@@ -67,12 +67,12 @@ git pull && ./start.sh restart
 
 On a `64 GB` CMP 170HX, the `21.35 GiB` text GPU weights, `0.42 GiB` DFlash2 drafter, and runtime scratch occupy `~24 GiB` of HBM (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), leaving `~39 GiB` of HBM for active KV streams and the GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
-| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Est. KV + State |
-|---|---|---|---:|
-| **`1 × 256K` `int8` KV *(default)*** | `./start.sh` | `1 × 256K` (`CONTEXT=266240`) | `~3.44 GiB` |
-| **`4 × 128K` `int8` KV** | `PARALLEL=4 CONTEXT=131072 ./start.sh restart` | `4 × 128K` (`512K` total KV tokens) | `~6.9 GiB` |
-| **`8 × 256K` `int8` KV** | `PARALLEL=8 CONTEXT=262144 ./start.sh restart` | `8 × 256K` (`2.1M` total KV tokens) | `~27.1 GiB` |
-| **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.1M` total KV tokens) | `~27.6 GiB` |
+| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Est. KV + State | Leftover GPU Prompt Cache |
+|---|---|---|---:|---:|
+| **`8 × 256K` `int8` KV *(default)*** | `./start.sh` | `8 × 256K` (`2.1M` total KV tokens) | `~27.1 GiB` | `~11 GiB` |
+| **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.1M` total KV tokens) | `~27.6 GiB` | `~11 GiB` |
+| **`4 × 256K` `int8` KV** | `PARALLEL=4 CONTEXT=262144 ./start.sh restart` | `4 × 256K` (`1.0M` total KV tokens) | `~13.6 GiB` | `~25 GiB` |
+| **`2 × 1M` `int8` KV** | `PARALLEL=2 CONTEXT=1048576 ./start.sh restart` | `2 × 1M` (`2.1M` total KV tokens, native 1M) | `~26.7 GiB` | `~12 GiB` |
 
 ---
 

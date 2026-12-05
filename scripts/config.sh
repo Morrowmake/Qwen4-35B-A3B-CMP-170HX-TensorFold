@@ -86,12 +86,12 @@ image_hash() {
 }
 CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-a3b-170hx-tf}"
 
-# Serving defaults: 1 x 256K window (int8 KV, DFlash2) on 64 GB HBM.
+# Serving defaults: 8 x 256K int8 KV + ~11 GiB GPU prompt cache on 64 GB HBM.
 SERVED_NAME="${SERVED_NAME:-qwen4-35b-a3b}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
-CONTEXT="${CONTEXT:-266240}"
-PARALLEL="${PARALLEL:-1}"
+CONTEXT="${CONTEXT:-262144}"
+PARALLEL="${PARALLEL:-8}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 KV_DTYPE="${KV_DTYPE:-int8}"
 THINKING="${THINKING:-1}"
