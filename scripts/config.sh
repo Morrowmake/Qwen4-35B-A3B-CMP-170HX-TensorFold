@@ -88,20 +88,52 @@ image_hash() {
 }
 CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-a3b-170hx-tf}"
 
-# Serving defaults: 8 x 256K int8 KV + auto GPU prompt cache (up to 8 GiB) on 64 GB HBM.
+# Serving defaults: hardware-adaptive by GPU VRAM tier (AUTO_SCALE=1) when CONTEXT/PARALLEL are unset or "auto".
+#   40 GiB:  4 x 128K (0.52M int8 KV)    |  80 GiB: 12 x 256K (3.15M int8 KV, +8 GiB prompt cache)
+#   48 GiB:  4 x 256K (1.05M int8 KV)    |  96 GiB: 16 x 256K (4.19M int8 KV, +8+ GiB prompt cache)
+#   64 GiB:  8 x 256K (2.10M int8 KV, +8 GiB prompt cache)  [default / fallback when nvidia-smi unavailable]
 SERVED_NAME="${SERVED_NAME:-qwen4-35b-a3b}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
-CONTEXT="${CONTEXT:-262144}"
-PARALLEL="${PARALLEL:-8}"
-MAX_TOKENS="${MAX_TOKENS:-32768}"
+AUTO_SCALE="${AUTO_SCALE:-1}"
 KV_DTYPE="${KV_DTYPE:-int8}"
+MAX_TOKENS="${MAX_TOKENS:-32768}"
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-0.95}"
 TOP_K="${TOP_K:-20}"
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
+
+GPU_VRAM_MIB="${GPU_VRAM_MIB:-}"
+if [[ -z "$GPU_VRAM_MIB" && "$GPU_ID" =~ ^[0-9]+$ ]]; then
+  GPU_VRAM_MIB=$(nvidia-smi -i "$GPU_ID" --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9' || true)
+fi
+
+_auto_ctx=262144
+_auto_par=8
+VRAM_TIER_LABEL="64 GiB default"
+if [[ "$AUTO_SCALE" == 1 && "$GPU_VRAM_MIB" =~ ^[0-9]+$ && "$GPU_VRAM_MIB" -gt 0 ]]; then
+  if (( GPU_VRAM_MIB < 45000 )); then
+    _auto_ctx=131072; _auto_par=4; VRAM_TIER_LABEL="40 GiB tier"
+  elif (( GPU_VRAM_MIB < 58000 )); then
+    _auto_ctx=262144; _auto_par=4; VRAM_TIER_LABEL="48 GiB tier"
+  elif (( GPU_VRAM_MIB < 74000 )); then
+    _auto_ctx=262144; _auto_par=8; VRAM_TIER_LABEL="64 GiB tier"
+  elif (( GPU_VRAM_MIB < 90000 )); then
+    _auto_ctx=262144; _auto_par=12; VRAM_TIER_LABEL="80 GiB tier"
+  else
+    _auto_ctx=262144; _auto_par=16; VRAM_TIER_LABEL="96 GiB+ tier"
+  fi
+  if [[ "$KV_DTYPE" == bf16 ]]; then
+    _auto_par=$(( _auto_par / 2 ))
+    (( _auto_par < 1 )) && _auto_par=1
+  fi
+fi
+
+if [[ -z "${CONTEXT:-}" || "${CONTEXT:-}" == auto ]]; then CONTEXT="$_auto_ctx"; fi
+if [[ -z "${PARALLEL:-}" || "${PARALLEL:-}" == auto ]]; then PARALLEL="$_auto_par"; fi
+unset _auto_ctx _auto_par
 
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-1}"
 

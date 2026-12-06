@@ -9,17 +9,19 @@
 # Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                                                    # 8 x 256K (CONTEXT=262144, PARALLEL=8), int8 KV, DFlash2
+#   ./start.sh                                                    # auto-scaled by GPU VRAM (64G: 8x256K, 80G: 12x256K, 96G: 16x256K)
 #   ./start.sh restart                                            # stop, then start again (new args validated before stopping)
-#   PARALLEL=16 CONTEXT=131072 ./start.sh restart                 # 16 x 128K high-concurrency swarm, int8 KV
+#   PARALLEL=16 CONTEXT=131072 ./start.sh restart                 # 16 x 128K high-concurrency swarm (64 GB), int8 KV
+#   PARALLEL=16 CONTEXT=196608 ./start.sh restart                 # 16 x 192K high-concurrency swarm (80 GB, full prefill_step=2048)
 #   PARALLEL=4 CONTEXT=262144 ./start.sh restart                  # 4 x 256K with large GPU prompt cache, int8 KV
-#   PARALLEL=2 CONTEXT=1048576 ./start.sh restart                 # 2 x 1M native long-context, int8 KV
+#   PARALLEL=2 CONTEXT=1048576 ./start.sh restart                 # 2 x 1M (64 GB) or PARALLEL=3 (80 GB) native long-context, int8 KV
+#   AUTO_SCALE=0 ./start.sh                                       # disable VRAM-tier auto-scaling (static 8 x 256K default)
 #   DRAFTS=0 ./start.sh restart                                   # disable drafting (--no-drafts)
 #   DRY_RUN=1 ./start.sh                                          # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
-#   serving  CONTEXT, PARALLEL, MAX_TOKENS, KV_DTYPE (int8|bf16), THINKING, REASONING_EFFORT,
-#            DRAFTS, TEMPERATURE, TOP_P, TOP_K, PROMPT_CACHE_GIB, SERVED_NAME, HOST, PORT
+#   serving  AUTO_SCALE (1|0), CONTEXT (auto|<tok>), PARALLEL (auto|1-16), MAX_TOKENS, KV_DTYPE (int8|bf16),
+#            THINKING, REASONING_EFFORT, DRAFTS, TEMPERATURE, TOP_P, TOP_K, PROMPT_CACHE_GIB, SERVED_NAME, HOST, PORT
 #   files    MODEL_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, SM, ZIG_CPU, ZIG_VERSION, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1,
@@ -43,7 +45,7 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576, not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
-for v in THINKING DRAFTS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+for v in THINKING DRAFTS AUTO_SCALE; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(none|minimal|low|medium|high|xhigh|max|0(\.[0-9]+)?)$ ]] ||
   die "REASONING_EFFORT is none, minimal, low, medium, high, xhigh, max or a number in [0, 0.99], not $REASONING_EFFORT"
 [[ "$KV_DTYPE" =~ ^(bf16|int8)$ ]] || die "KV_DTYPE is bf16 or int8, not $KV_DTYPE"
@@ -87,8 +89,8 @@ source ./scripts/banner.sh
 echo
 banner
 printf '\n%s  FITQ TensorFold Start Script (%s)%s\n' "$M" "$GPU_LABEL" "$R"
-printf '%s  %s · GPU %s (sm_%s) · %s at once · %s-token window · %s KV · drafts %s · port %s%s\n\n' \
-  "$D" "$MODEL_LABEL" "$GPU_ID" "$SM" "$(arg_value --parallel)" "$(arg_value --context)" "$KV_DTYPE" "$(drafts_label)" "$PORT" "$R"
+printf '%s  %s · GPU %s (%s, sm_%s) · %s at once · %s-token window · %s KV · drafts %s · port %s%s\n\n' \
+  "$D" "$MODEL_LABEL" "$GPU_ID" "$VRAM_TIER_LABEL" "$SM" "$(arg_value --parallel)" "$(arg_value --context)" "$KV_DTYPE" "$(drafts_label)" "$PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -285,12 +287,12 @@ else
   fail "the smoke test request failed; the server is still running"
 fi
 
-IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+IP=$( (hostname -I 2>/dev/null || hostname -i 2>/dev/null || true) | awk '{print $1}' )
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
 printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED" "$PORT" "$R"
 cat <<EOF
     API      http://${IP:-<host-address>}:$PORT/v1   (model: $SERVED)
-    GPU      GPU $GPU_ID ($GPU_LABEL, sm_$SM) · ${avail_gb} GiB VRAM was free
+    GPU      GPU $GPU_ID ($GPU_LABEL, $VRAM_TIER_LABEL, sm_$SM) · ${avail_gb} GiB VRAM was free
     Loaded   in ${LOADED_S}s
     Model    $MODEL_DIR ($QUANT_LABEL)
     Window   $(arg_value --context) tokens · $(arg_value --parallel) at once · $KV_DTYPE KV · drafts $(drafts_label)
