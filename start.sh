@@ -9,11 +9,11 @@
 # Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                                                    # 1 x 256K window (CONTEXT=266240), int8 KV, DFlash2
+#   ./start.sh                                                    # 8 x 256K (CONTEXT=262144, PARALLEL=8), int8 KV, DFlash2
 #   ./start.sh restart                                            # stop, then start again (new args validated before stopping)
-#   PARALLEL=4 CONTEXT=131072 ./start.sh restart                  # 4 x 128K multi-session, int8 KV
-#   PARALLEL=8 CONTEXT=262144 ./start.sh restart                  # 8 x 256K long-context swarm, int8 KV
 #   PARALLEL=16 CONTEXT=131072 ./start.sh restart                 # 16 x 128K high-concurrency swarm, int8 KV
+#   PARALLEL=4 CONTEXT=262144 ./start.sh restart                  # 4 x 256K with large GPU prompt cache, int8 KV
+#   PARALLEL=2 CONTEXT=1048576 ./start.sh restart                 # 2 x 1M native long-context, int8 KV
 #   DRAFTS=0 ./start.sh restart                                   # disable drafting (--no-drafts)
 #   DRY_RUN=1 ./start.sh                                          # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
