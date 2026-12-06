@@ -130,21 +130,26 @@ Measured against exact BF16 `Qwen/Qwen4-35B-A3B` with INT8 dynamic activations (
 
 ### Kernel Optimizations (`patches/0002-qwen4-sampler-and-gdn-optimizations.patch`)
 
-Three `sm_80` CUDA optimizations layered cleanly on top of `0001-fitq-qwen4-cuda.patch`:
+Six `sm_80` CUDA optimizations layered cleanly on top of `0001-fitq-qwen4-cuda.patch`:
 1. **Sliced top-k sampler wiring (`cuda_draw.zig`):** Passes the unused tail of `d.meta` as scratch to `d.draws.drawRows()`, enabling the 31-CTA sliced top-k path instead of single-CTA `tf_draw_rows` (`~430–630 µs` → `~37 µs` at `R=8`).
 2. **1-pass `uint4` pigeonhole `slice_top` (`sample_slices.cuh`):** Replaces 20 SMEM scans (`40 __syncthreads()`) with a single vectorized register load, bitonic per-thread max threshold, and warp-prefix compaction (`2.85×–3.24×` faster: `42.8 → 15.0 µs` at `R=8`, `259.5 → 84.0 µs` at `R=64`, `0` mismatches).
-3. **Unified 512-thread preloaded-state multi-row GDN (`qwen4_kv8.cu`, `cuda_gdn.zig`):** Hoists `S_0` `ldcs_f4` loads to kernel entry to overlap DRAM latency with conv/norm/WY setup, uses `8 wm × 2 wk` BF16 `m16n8k16` with intra-CTA `ksplit_ws`/`ksplit_oq` (zero global `ys_buf`/atomics), and unifies `batch_max_rows` `2..8` (`30.40 → 16.33 µs/layer` L2-cold at `C=1`, `1.86×`; `23.49 → 17.24 µs/layer` at `C=8`, `1.36×`; 0-bit match vs `multi_split` across `rows=1..8`, verify/commit modes, and `weight_flags`).
+3. **Unified 512-thread preloaded-state multi-row GDN (`qwen4_kv8.cu`, `cuda_gdn.zig`):** Hoists `S_0` `ldcs_f4` loads to kernel entry to overlap DRAM latency with conv/norm/WY setup, uses `8 wm × 2 wk` BF16 `m16n8k16` with intra-CTA `ksplit_ws`/`ksplit_oq` (zero global `ys_buf`/atomics), and unifies `batch_max_rows` `2..8` (`30.40 → 16.33 µs/layer` L2-cold at `C=1`, `1.86×`; `23.49 → 17.24 µs/layer` at `C=8`, `1.36×`; 0-bit match vs `multi_split`).
+4. **16-row eighth-block narrow `plain8` decode (`fitq_narrow.cuh`, `fitq_dec.cu`, `fitq_p5.zig`, `fitq.zig`):** Eliminates global Split-K (`nks=1`) and atomic reduction for `plain8` narrow projections (`o_proj`, `qkv`, `q_proj`; `44` regs, 0-bit exact): `1.25×–1.66×` faster on `[2048, 4096]` (`11.19 → 8.94 µs` at `M=8`, `19.22 → 11.61 µs` at `M=14`) and `1.25×–2.14×` faster on `[2048, 2048]` / `[4096, 2048]` (`1,203 GB/s`).
+5. **Fused MoE FP32 mix + HC writeback + RMSNorm (`qwen4_hc.cu`, `cuda_hc.zig`, `cuda_fitq.zig`, `cuda_gpu.zig`):** Defers `q4_mix_f32` and fuses it directly into `qwen4_hc_writeback_norm_fused` / `qwen4_hc_writeback_vec` (0-bit exact), eliminating `40` kernel launches/round and `[M, 2048]` BF16 branch round-trips (`1.16×–1.47×` faster across `M=4..64`).
+6. **Direct-register & Split-K BF16 `hc.down` + `shared.down` (`qwen4_projection.cu`, `cuda_gpu.zig`):** Zero-SMEM K-permuted `uint4` `m16n8k16` (`qwen4_bf16_regtc_w16x8_wk8`, `256` CTAs) for `hc.down [256, 8192]` at `M=2..8` (`9.74 → 8.06 µs`, `1.15×–1.21×`); `32x64_sep + bf16_sk_reduce` (`SK=32`, fused `act_mode=1`, eliminating `80` `hc_act_vec` launches/round) at `M=17..32` & `M=64`; and 128-CTA `tc64_w16x8_wk4` (`sk_inter=1`) for `shared.down [2048, 512]` at `M=2..8` (`6.35 → 5.57 µs`, `1.14×–1.17×`).
 
 Verified on unlocked `128 SM` CMP 170HX cards (`180 W` cap, `--kv-cache int8`, DFlash2 `T=0.7, top_k=20`, `max_tokens=400`; `4K / 32K / 128K` needle-in-a-haystack pass, `test-fitq-host` and `test-qwen4-host` pass):
 
 | Card & Tier | Metric | Stock (`0001`) | Optimized (`0001 + 0002`) | Delta |
 |---|---|---:|---:|---:|
-| **`64 GB` CMP 170HX** (`8 × 256K`, `1458 MHz` HBM, `180 W`) | DFlash2 round time (`C1` / `C2` / `C4` / `C8` Structured) | `10.89` / `12.88` / `17.11` / `22.87 ms/rnd` | `10.25` / `11.69` / `16.01` / `21.36 ms/rnd` | **`-0.64` to `-1.51 ms/rnd` (`+6.2%` to `+10.2%`)** |
-| **`64 GB` CMP 170HX** (`8 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` Structured (`C1` / `C2` / `C4` / `C8`) | `666.3` / `1,004.2` / `1,433.5` / `2,015.9 tok/s` | `735.5` / `1,221.2` / `1,594.6` / `2,108.3 tok/s` | **`+4.6%` to `+21.6%`** |
-| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` `C1` / `C8` / `C12` Structured | `671.4` / `2,133.9` / `2,490.3 tok/s` | `731.0` / `2,345.1` / `2,574.5* tok/s` | **`+3.4%` to `+9.9%`** |
-| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` `C1` / `C12` Code & Prose | Code `541.5` / `1,485.4` · Prose `267.4` / `1,013.5` | Code `639.7` / `1,635.6` · Prose `302.7` / `1,142.4` | **`+10.1%` to `+18.1%`** |
+| **`64 GB` CMP 170HX** (`8 × 256K`, `1458 MHz` HBM, `180 W`) | Pure decode round time (`C1` / `C2` / `C4` / `C8`, `T=0.7`) | `10.87` / `12.47` / `14.89` / `18.53 ms/rnd` | `10.04` / `11.43` / `14.33` / `17.87 ms/rnd` | **`-0.56` to `-1.04 ms/rnd` (`+3.7%` to `+9.1%`)** |
+| **`64 GB` CMP 170HX** (`8 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` Structured (`C1` / `C2` / `C4` / `C8`) | `644.2` / `1,007.7` / `1,412.0` / `1,946.6 tok/s` | `698.0` / `1,117.3` / `1,563.6` / `2,031.6 tok/s` | **`+4.4%` to `+10.9%`** |
+| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | Pure decode round time (`C1` / `C2` / `C4` / `C8` / `C12`, `T=0.7`) | `10.56` / `11.70` / `14.14` / `17.61` / `21.85 ms/rnd` | `9.67` / `10.93` / `13.56` / `17.02` / `21.15 ms/rnd` | **`-0.58` to `-0.89 ms/rnd` (`+3.3%` to `+9.2%`)** |
+| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` Structured (`C1` / `C2` / `C8` / `C12`) | `671.4` / `1,129.1` / `2,133.9` / `2,490.3 tok/s` | `748.5` / `1,259.6` / `2,312.2` / `2,500.4* tok/s` | **`+0.4%` to `+11.6%`** |
+| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` `C1` / `C2` / `C12` Code & Prose | Code `541.5` / `822.1` / `1,485.4` · Prose `267.4` / `1,013.5` | Code `678.9` / `975.4` / `1,624.9` · Prose `327.3` / `1,150.4` | **`+9.4%` to `+25.4%`** |
+| **`80 GB` CMP 170HX +HBM** (`12 × 256K`, `1728 MHz` HBM, `180 W`) | Pure decode round time (`C1` / `C2` / `C4` / `C8` / `C12`, `T=0.7`) | `9.96` / `11.16` / `13.82` / `17.34` / `21.87 ms/rnd` | `9.32` / `10.26` / `13.32` / `16.98` / `21.25 ms/rnd` | **`-0.36` to `-0.90 ms/rnd` (`+2.1%` to `+8.8%`)** |
 
-<sub>\* `C12` Structured on `80 GB` reported as 3-run median (`2,574.5 tok/s`; warm runs `2,575.6` / `2,574.5 tok/s`, cold first wave `2,276.0 tok/s`).</sub>
+<sub>\* `C12` Structured on `80 GB` reported as 3-run median (`2,500.4 tok/s` on `1458 MHz`, `2,494.9 tok/s` on `1728 MHz`; peak `80 GB +HBM` reaches `763.1` C1 / `1,301.7` C2 / `2,345.0` C8 Structured and `343.2` C1 Prose).</sub>
 
 ---
 
