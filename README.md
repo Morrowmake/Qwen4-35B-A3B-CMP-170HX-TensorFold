@@ -9,7 +9,7 @@
 
 > **[PENDING FINAL BENCHMARKS]** — Final `sparkDash` hero card and optimized `PrefillBench` / `DecodeBench` speed tables will be added once Ampere kernel tuning and final patch export are complete.
 
-Dockerized serving recipe for **[`Morrowmake/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake)** (`44.19 GB` on disk; **`21.35 GiB` text GPU weights** + `~20.5 GB` host-RAM n-gram PLE table) with the standalone **[`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw-Morrowmake)** drafter (`455.7 MB`) on a `64 GB` CMP 170HX (or `A100` / `64 GB+` GPU) using **TensorFold 1.3.10** (`2866350d5c` + [`patches/`](patches/)).
+Dockerized serving recipe for **[`Morrowmake/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake)** (`44.19 GB` on disk; **`21.35 GiB` text GPU weights** + `~20.5 GB` host-RAM n-gram PLE table) with the standalone **[`Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake)** drafter (`522.6 MB`, `8.00 bpw` `plain8` unrotated) on a `64 GB` CMP 170HX (or `A100` / `64 GB+` GPU) using **TensorFold 1.3.10** (`2866350d5c` + [`patches/`](patches/)).
 
 > **Have a `24 GB` GPU (`RTX 3090`)?** See [`Morrowmake/Qwen4-35B-A3B-RTX-3090-TensorFold`](https://github.com/Morrowmake/Qwen4-35B-A3B-RTX-3090-TensorFold) (`3.20 bpw`, `36.23 GB` disk / `13.93 GiB` GPU weights).
 >
@@ -65,7 +65,7 @@ git pull && ./start.sh restart
 
 ## Presets & VRAM Sizing (`64 GB` HBM)
 
-On a `64 GB` CMP 170HX, the `21.35 GiB` text GPU weights, `0.42 GiB` DFlash2 drafter, and runtime scratch occupy `~24 GiB` of HBM (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), leaving `~39 GiB` of HBM for active KV streams and the GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
+On a `64 GB` CMP 170HX, the `21.35 GiB` text GPU weights, `0.49 GiB` DFlash2 drafter (`8.00 bpw` `plain8` unrotated; `+38 MiB` live VRAM over `6.00 bpw`), and runtime scratch occupy `~24 GiB` of HBM (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM), leaving `~39 GiB` of HBM for active KV streams and the GPU prompt cache. With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
 | Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Est. KV + State | Leftover GPU Prompt Cache |
 |---|---|---|---:|---:|
