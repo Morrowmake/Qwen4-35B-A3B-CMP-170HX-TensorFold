@@ -87,6 +87,17 @@ Measured against exact BF16 `Qwen/Qwen4-35B-A3B` with INT8 dynamic activations (
 | Held-out self-generated replies (`48` conversations) | `41,389` | `0.038936` | `0.022903` | `1.70×` | `94.59%` | `99.84%` | `0.108%` |
 | Built-in `fitq eval` benchmark (`48` documents) | `32,102` | `0.027362` | `0.015654` | `1.75×` | `94.32%` | `99.85%` | `0.048%` |
 
+### Served End-to-End Verification (`TensorFold 1.3.10`, `int8` KV + `8.00 bpw` DFlash2)
+
+Measured live through the served OpenAI API (`--kv-cache int8`, FP32 Gated DeltaNet state, live `8.00 bpw` `plain8` DFlash2 drafter, `xgrammar`, model-card sampling `temperature=0.6`, `top_p=0.95`, `top_k=20`, thinking on):
+
+| Benchmark | Result | Details |
+|---|---|---|
+| **`GSM8K-Platinum`** (`1,209` items) | **`99.26%`** (`1,200 / 1,209`) | `0` token-cap hits, `0` loops |
+| **Long-Context (`16K / 64K / 128K`)** (`180` probes) | **`100.0%`** (`180 / 180`) | `RULER` Multi-Key + 5-Hop Variable Tracking + Zero-Overlap `NoLiMa` (`60/60` at `16K`, `60/60` at `64K`, `60/60` at `128K`, `0` loops) |
+| **`IFEval`** (`541` prompts / `834` instructions) | **`77.63%`** / **`83.21%`** *(strict)* | Official Google checker, thinking on (`82.26%` prompt / `86.21%` instruction loose) |
+| **100-Prompt Loop / JSON Canary** | **`1.0` loop / 100** | **`100%` valid JSON** on all EOS-completed schema prompts (`37 / 37`) |
+
 ---
 
 ## Performance (`1× CMP 170HX`, `64 GB`, `250 W` Stock, `5.00 bpw`, `--kv-cache int8`, DFlash2)
