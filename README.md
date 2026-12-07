@@ -28,9 +28,9 @@ cd Qwen4-35B-A3B-CMP-170HX-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:2866350-sm80` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:2866350-sm80` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch` and `0002-qwen4-sampler-and-gdn-optimizations.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model, companion tokenizer/config files, and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set), link `model.fitq` and `drafter.fitq`, and verify `FITQ` magic bytes and pinned SHA-256 checksums.
-3. Validate serving flags, launch the container on `GPU 0` (`8 × 256K` context, `int8` KV, auto GPU prompt cache up to `8 GiB`, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
+3. Auto-size `PARALLEL × CONTEXT` from the target GPU's VRAM tier (`AUTO_SCALE=1`, e.g., `8 × 256K` on `64 GB`, `12 × 256K` on unlocked `80 GB`, `16 × 256K` on `96 GB+`), validate serving flags, launch the container on `GPU 0` (`int8` KV, auto GPU prompt cache up to `8 GiB`, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
 Stop cleanly with `./stop.sh`. Preview the Docker command without launching via `DRY_RUN=1 ./start.sh`.
 
@@ -65,14 +65,28 @@ git pull && ./start.sh restart
 
 ---
 
-## Presets & VRAM Sizing (`64 GB` HBM)
+## Presets & Hardware-Adaptive VRAM Sizing (`40–96+ GB` HBM)
 
 On a `64 GB` CMP 170HX, the `21.35 GiB` text GPU weights, `0.49 GiB` DFlash2 drafter (`8.00 bpw` `plain8` unrotated), and runtime scratch leave `~39 GiB` of HBM for active KV streams and the auto-sized GPU prompt cache (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM). With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
+When `AUTO_SCALE=1` (default) and `CONTEXT` / `PARALLEL` are unset (or `auto`), `scripts/config.sh` queries `nvidia-smi` for `GPU_ID` and picks a VRAM-matched default tier (halving `PARALLEL` automatically when `KV_DTYPE=bf16`). Set `AUTO_SCALE=0` or explicit `PARALLEL=` / `CONTEXT=` values to override:
+
+| Detected GPU VRAM | Auto Tier (`int8` KV) | Total Active KV Tokens | Notes |
+|---|---|---:|---|
+| `< 45,000 MiB` (`40 GB` A100 / CMP) | `4 × 128K` | `0.52M` | Fits comfortably under `40 GiB` |
+| `45,000–57,999 MiB` (`48 GB`) | `4 × 256K` | `1.05M` | Leaves room for prompt cache |
+| `58,000–73,999 MiB` (`64 GB` CMP 170HX *(default)*) | `8 × 256K` | `2.10M` | `50.92 GiB` active + up to `8 GiB` prompt cache |
+| `74,000–89,999 MiB` (`80 GB` unlocked CMP 170HX / A100) | `12 × 256K` | `3.15M` | Full `prefill_step=2048` + `8 GiB` prompt cache |
+| `>= 90,000 MiB` (`96 GB+`) | `16 × 256K` | `4.19M` | Max concurrency at full `256K` window |
+
+Explicit preset overrides (any `64 GB+` card):
+
 | Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Active VRAM | Auto GPU Prompt Cache |
 |---|---|---|---:|---:|
-| **`8 × 256K` `int8` KV *(default)*** | `./start.sh` | `8 × 256K` (`2.1M` total KV tokens) | `50.92 GiB` | up to `8 GiB` |
+| **`8 × 256K` `int8` KV *(64 GB auto)*** | `./start.sh` | `8 × 256K` (`2.1M` total KV tokens) | `50.92 GiB` | up to `8 GiB` |
+| **`12 × 256K` `int8` KV *(80 GB auto)*** | `./start.sh` | `12 × 256K` (`3.15M` total KV tokens) | `~65.3 GiB` | up to `8 GiB` |
 | **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.1M` total KV tokens) | `52.05 GiB` | auto |
+| **`16 × 192K` `int8` KV *(80 GB swarm)*** | `PARALLEL=16 CONTEXT=196608 ./start.sh restart` | `16 × 192K` (`3.1M` total KV tokens) | `~65.8 GiB` | auto |
 | **`4 × 256K` `int8` KV** | `PARALLEL=4 CONTEXT=262144 ./start.sh restart` | `4 × 256K` (`1.0M` total KV tokens) | `38.13 GiB` | auto |
 | **`2 × 1M` `int8` KV** | `PARALLEL=2 CONTEXT=1048576 ./start.sh restart` | `2 × 1M` (`2.1M` total KV tokens, native 1M) | `51.03 GiB` | auto |
 
@@ -125,6 +139,29 @@ Measured live through the served OpenAI API (`--kv-cache int8`, FP32 Gated Delta
 | `8` | `1,046.3 tok/s` *(144.2)* | `1,681.3 tok/s` *(249.2)* | `2,715.2 tok/s` *(370.6)* |
 | `16` | `1,418.2 tok/s` *(108.2)* | `1,761.2 tok/s` *(159.5)* | `3,481.1 tok/s` *(247.6)* |
 
+### Kernel Optimizations (`patches/0002-qwen4-sampler-and-gdn-optimizations.patch`)
+
+Six `sm_80` CUDA optimizations layered cleanly on top of `0001-fitq-qwen4-cuda.patch`:
+1. **Sliced top-k sampler wiring (`cuda_draw.zig`):** Passes the unused tail of `d.meta` as scratch to `d.draws.drawRows()`, enabling the 31-CTA sliced top-k path instead of single-CTA `tf_draw_rows` (`~430–630 µs` → `~37 µs` at `R=8`).
+2. **1-pass `uint4` pigeonhole `slice_top` (`sample_slices.cuh`):** Replaces 20 SMEM scans (`40 __syncthreads()`) with a single vectorized register load, bitonic per-thread max threshold, and warp-prefix compaction (`2.85×–3.24×` faster: `42.8 → 15.0 µs` at `R=8`, `259.5 → 84.0 µs` at `R=64`, `0` mismatches).
+3. **Unified 512-thread preloaded-state multi-row GDN (`qwen4_kv8.cu`, `cuda_gdn.zig`):** Hoists `S_0` `ldcs_f4` loads to kernel entry to overlap DRAM latency with conv/norm/WY setup, uses `8 wm × 2 wk` BF16 `m16n8k16` with intra-CTA `ksplit_ws`/`ksplit_oq` (zero global `ys_buf`/atomics), and unifies `batch_max_rows` `2..8` (`30.40 → 16.33 µs/layer` L2-cold at `C=1`, `1.86×`; `23.49 → 17.24 µs/layer` at `C=8`, `1.36×`; 0-bit match vs `multi_split`).
+4. **16-row eighth-block narrow `plain8` decode (`fitq_narrow.cuh`, `fitq_dec.cu`, `fitq_p5.zig`, `fitq.zig`):** Eliminates global Split-K (`nks=1`) and atomic reduction for `plain8` narrow projections (`o_proj`, `qkv`, `q_proj`; `44` regs, 0-bit exact): `1.25×–1.66×` faster on `[2048, 4096]` (`11.19 → 8.94 µs` at `M=8`, `19.22 → 11.61 µs` at `M=14`) and `1.25×–2.14×` faster on `[2048, 2048]` / `[4096, 2048]` (`1,203 GB/s`).
+5. **Fused MoE FP32 mix + HC writeback + RMSNorm (`qwen4_hc.cu`, `cuda_hc.zig`, `cuda_fitq.zig`, `cuda_gpu.zig`):** Defers `q4_mix_f32` and fuses it directly into `qwen4_hc_writeback_norm_fused` / `qwen4_hc_writeback_vec` (0-bit exact), eliminating `40` kernel launches/round and `[M, 2048]` BF16 branch round-trips (`1.16×–1.47×` faster across `M=4..64`).
+6. **Direct-register & Split-K BF16 `hc.down` + `shared.down` (`qwen4_projection.cu`, `cuda_gpu.zig`):** Zero-SMEM K-permuted `uint4` `m16n8k16` (`qwen4_bf16_regtc_w16x8_wk8`, `256` CTAs) for `hc.down [256, 8192]` at `M=2..8` (`9.74 → 8.06 µs`, `1.15×–1.21×`); `32x64_sep + bf16_sk_reduce` (`SK=32`, fused `act_mode=1`, eliminating `80` `hc_act_vec` launches/round) at `M=17..32` & `M=64`; and 128-CTA `tc64_w16x8_wk4` (`sk_inter=1`) for `shared.down [2048, 512]` at `M=2..8` (`6.35 → 5.57 µs`, `1.14×–1.17×`).
+
+Verified on unlocked `128 SM` CMP 170HX cards (`180 W` cap, `--kv-cache int8`, DFlash2 `T=0.7, top_k=20`, `max_tokens=400`; `4K / 32K / 128K` needle-in-a-haystack pass, `test-fitq-host` and `test-qwen4-host` pass):
+
+| Card & Tier | Metric | Stock (`0001`) | Optimized (`0001 + 0002`) | Delta |
+|---|---|---:|---:|---:|
+| **`64 GB` CMP 170HX** (`8 × 256K`, `1458 MHz` HBM, `180 W`) | Pure decode round time (`C1` / `C2` / `C4` / `C8`, `T=0.7`) | `10.87` / `12.47` / `14.89` / `18.53 ms/rnd` | `10.04` / `11.43` / `14.33` / `17.87 ms/rnd` | **`-0.56` to `-1.04 ms/rnd` (`+3.7%` to `+9.1%`)** |
+| **`64 GB` CMP 170HX** (`8 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` Structured (`C1` / `C2` / `C4` / `C8`) | `644.2` / `1,007.7` / `1,412.0` / `1,946.6 tok/s` | `698.0` / `1,117.3` / `1,563.6` / `2,031.6 tok/s` | **`+4.4%` to `+10.9%`** |
+| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | Pure decode round time (`C1` / `C2` / `C4` / `C8` / `C12`, `T=0.7`) | `10.56` / `11.70` / `14.14` / `17.61` / `21.85 ms/rnd` | `9.67` / `10.93` / `13.56` / `17.02` / `21.15 ms/rnd` | **`-0.58` to `-0.89 ms/rnd` (`+3.3%` to `+9.2%`)** |
+| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` Structured (`C1` / `C2` / `C8` / `C12`) | `671.4` / `1,129.1` / `2,133.9` / `2,490.3 tok/s` | `748.5` / `1,259.6` / `2,312.2` / `2,500.4* tok/s` | **`+0.4%` to `+11.6%`** |
+| **`80 GB` CMP 170HX** (`12 × 256K`, `1458 MHz` HBM, `180 W`) | `sparkDash` `C1` / `C2` / `C12` Code & Prose | Code `541.5` / `822.1` / `1,485.4` · Prose `267.4` / `1,013.5` | Code `678.9` / `975.4` / `1,624.9` · Prose `327.3` / `1,150.4` | **`+9.4%` to `+25.4%`** |
+| **`80 GB` CMP 170HX +HBM** (`12 × 256K`, `1728 MHz` HBM, `180 W`) | Pure decode round time (`C1` / `C2` / `C4` / `C8` / `C12`, `T=0.7`) | `9.96` / `11.16` / `13.82` / `17.34` / `21.87 ms/rnd` | `9.32` / `10.26` / `13.32` / `16.98` / `21.25 ms/rnd` | **`-0.36` to `-0.90 ms/rnd` (`+2.1%` to `+8.8%`)** |
+
+<sub>\* `C12` Structured on `80 GB` reported as 3-run median (`2,500.4 tok/s` on `1458 MHz`, `2,494.9 tok/s` on `1728 MHz`; peak `80 GB +HBM` reaches `763.1` C1 / `1,301.7` C2 / `2,345.0` C8 Structured and `343.2` C1 Prose).</sub>
+
 ---
 
 ## Configuration & Environment Overrides
@@ -135,8 +172,10 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 |---|---|---|
 | `GPU_ID` | `0` | Host GPU index passed to Docker `--gpus device=$GPU_ID` |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | Listen address and port |
-| `CONTEXT` / `PARALLEL` | `262144` / `8` | Window length and concurrent stream slots |
-| `KV_DTYPE` | `int8` | Global KV cache precision (`int8` or `bf16`) |
+| `AUTO_SCALE` | `1` | `1` auto-sizes `PARALLEL × CONTEXT` from `GPU_ID` VRAM tier; `0` uses static `8 × 256K` |
+| `CONTEXT` / `PARALLEL` | `auto` (`8 × 256K` on 64 GB, `12 × 256K` on 80 GB) | Window length and concurrent stream slots (explicit values override `AUTO_SCALE`) |
+| `GPU_VRAM_MIB` | *(auto via `nvidia-smi`)* | Override detected GPU VRAM (MiB) for dry-runs or testing |
+| `KV_DTYPE` | `int8` | Global KV cache precision (`int8` or `bf16`; auto-scale halves `PARALLEL` for `bf16`) |
 | `DRAFTS` | `1` | `1` enables DFlash2 (`--drafter`), `0` passes `--no-drafts` |
 | `THINKING` / `REASONING_EFFORT` | `1` / *(unset)* | Thinking mode toggle and effort override |
 | `PROMPT_CACHE_GIB` | *(auto)* | Cap GPU prompt cache size in GiB |
@@ -154,5 +193,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) and [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).
