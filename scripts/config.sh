@@ -113,14 +113,14 @@ fi
 _auto_ctx=262144
 _auto_par=8
 VRAM_TIER_LABEL="64 GiB default"
-if [[ "$AUTO_SCALE" == 1 && "$GPU_VRAM_MIB" =~ ^[0-9]+$ && "$GPU_VRAM_MIB" -gt 0 ]]; then
-  if (( GPU_VRAM_MIB < 45000 )); then
+if [[ "$AUTO_SCALE" == 1 && "$GPU_VRAM_MIB" =~ ^[0-9]+$ ]] && (( 10#$GPU_VRAM_MIB > 0 )); then
+  if (( 10#$GPU_VRAM_MIB < 45000 )); then
     _auto_ctx=131072; _auto_par=4; VRAM_TIER_LABEL="40 GiB tier"
-  elif (( GPU_VRAM_MIB < 58000 )); then
+  elif (( 10#$GPU_VRAM_MIB < 58000 )); then
     _auto_ctx=262144; _auto_par=4; VRAM_TIER_LABEL="48 GiB tier"
-  elif (( GPU_VRAM_MIB < 74000 )); then
+  elif (( 10#$GPU_VRAM_MIB < 74000 )); then
     _auto_ctx=262144; _auto_par=8; VRAM_TIER_LABEL="64 GiB tier"
-  elif (( GPU_VRAM_MIB < 90000 )); then
+  elif (( 10#$GPU_VRAM_MIB < 90000 )); then
     _auto_ctx=262144; _auto_par=12; VRAM_TIER_LABEL="80 GiB tier"
   else
     _auto_ctx=262144; _auto_par=16; VRAM_TIER_LABEL="96 GiB+ tier"

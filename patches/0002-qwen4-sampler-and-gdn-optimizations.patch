@@ -44,7 +44,7 @@ Wave 2 (narrow plain8, MoE+HC writeback fusion, BF16 hc.down & shared.down):
      (sk_inter=1) instead of 64-CTA tc64_16x32 (6.35 -> 5.57 us, 1.14x-1.17x).
 ---
 diff --git a/zig/kernels/cuda/fitq_dec.cu b/zig/kernels/cuda/fitq_dec.cu
-index a60c29ef..6da3fdbb 100644
+index a60c29e..6da3fdb 100644
 --- a/zig/kernels/cuda/fitq_dec.cu
 +++ b/zig/kernels/cuda/fitq_dec.cu
 @@ -145,6 +145,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_dec_narrow_plain8_1
@@ -68,7 +68,7 @@ index a60c29ef..6da3fdbb 100644
  TF_FITQ_DEC_U4V(t3p5_4v_mb3, Fq10T3p5U4v, 3)
  
 diff --git a/zig/kernels/cuda/fitq_narrow.cuh b/zig/kernels/cuda/fitq_narrow.cuh
-index addff612..277124fd 100644
+index addff61..277124f 100644
 --- a/zig/kernels/cuda/fitq_narrow.cuh
 +++ b/zig/kernels/cuda/fitq_narrow.cuh
 @@ -239,4 +239,110 @@ FQ_DEV void narrow_body(const Seg& seg, int rows) {
@@ -183,7 +183,7 @@ index addff612..277124fd 100644
 +
  }  // namespace tf_fitq
 diff --git a/zig/kernels/cuda/qwen4_hc.cu b/zig/kernels/cuda/qwen4_hc.cu
-index 3b2ccd02..b6268fbf 100644
+index 3b2ccd0..be562fc 100644
 --- a/zig/kernels/cuda/qwen4_hc.cu
 +++ b/zig/kernels/cuda/qwen4_hc.cu
 @@ -714,6 +714,238 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_writeback_norm_fused(
@@ -219,7 +219,7 @@ index 3b2ccd02..b6268fbf 100644
 +    float b[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 +    if (off < D) {
 +        float sum0[4] = {0.f, 0.f, 0.f, 0.f}, sum1[4] = {0.f, 0.f, 0.f, 0.f};
-+        const bool stream_ld = (gridDim.x > 16u);
++        const bool stream_ld = (gridDim.y == 1u && gridDim.x > 16u);
 +#pragma unroll
 +        for (int j = 0; j < 8; ++j) {
 +            const size_t slot = static_cast<size_t>(r) * 8 + j;
@@ -426,7 +426,7 @@ index 3b2ccd02..b6268fbf 100644
  extern "C" __global__ void __launch_bounds__(256) qwen4_hc_act_vec(
      const unsigned short* __restrict__ x,
 diff --git a/zig/kernels/cuda/qwen4_kv8.cu b/zig/kernels/cuda/qwen4_kv8.cu
-index edc6ecc7..0277b517 100644
+index edc6ecc..dcf7008 100644
 --- a/zig/kernels/cuda/qwen4_kv8.cu
 +++ b/zig/kernels/cuda/qwen4_kv8.cu
 @@ -2827,12 +2827,13 @@ extern "C" __global__ void __launch_bounds__(256, 3)
@@ -599,32 +599,29 @@ index edc6ecc7..0277b517 100644
              }
 -            sq = warp_sum(sq);
 -            const float iq = rsqrtf(sq + 1e-6f) * (1.0f / sqrtf((float)DK));
--            __syncwarp();
--#pragma unroll
--            for (int i = 0; i < 4; ++i) {
--                qs[warp][lane * 4 + i] = q4[i] * iq;
--                ks[warp][lane * 4 + i] = k4[i] * ik;
--            }
--        } else {
 +            const float ik = rsqrtf(warp_sum(sk) + 1e-6f);
              __syncwarp();
- #pragma unroll
-             for (int i = 0; i < 4; ++i) ks[warp][lane * 4 + i] = k4[i] * ik;
-         }
++#pragma unroll
++            for (int i = 0; i < 4; ++i) ks[warp][lane * 4 + i] = k4[i] * ik;
++        }
 +    } else if (need_out) {
 +        const int r = warp - 8;
 +        if (r < rows) {
 +            float q4[4], sq = 0.0f;
-+#pragma unroll
-+            for (int i = 0; i < 4; ++i) {
+ #pragma unroll
+             for (int i = 0; i < 4; ++i) {
+-                qs[warp][lane * 4 + i] = q4[i] * iq;
+-                ks[warp][lane * 4 + i] = k4[i] * ik;
 +                q4[i] = qs[r][lane * 4 + i];
 +                sq = __fmaf_rn(q4[i], q4[i], sq);
-+            }
+             }
+-        } else {
 +            const float iq = rsqrtf(warp_sum(sq) + 1e-6f) * (1.0f / sqrtf((float)DK));
-+            __syncwarp();
-+#pragma unroll
+             __syncwarp();
+ #pragma unroll
+-            for (int i = 0; i < 4; ++i) ks[warp][lane * 4 + i] = k4[i] * ik;
 +            for (int i = 0; i < 4; ++i) qs[r][lane * 4 + i] = q4[i] * iq;
-+        }
+         }
      }
      __syncthreads();
  
@@ -652,19 +649,21 @@ index edc6ecc7..0277b517 100644
              int r = 0, base = 0;
              while (base + r + 1 <= p) { base += r + 1; ++r; }
              const int j = p - base;
-@@ -3039,147 +3073,144 @@ extern "C" __global__ void __launch_bounds__(256, 4)
+@@ -3039,22 +3073,22 @@ extern "C" __global__ void __launch_bounds__(256, 4)
          }
          __syncthreads();
  
 -        // Step 3: Build BF16 W (packed in ks) & BF16 Q (packed in qs) + FP32 U (us_s)
 -        // Uniform single __syncthreads() separates ks/qs reads from in-place w_bf/q_bf overwrites.
-+        // Step 3: Parallel W (0..127), Q (128..255), and U (256..383) build
++        // Step 3: Parallel W (0..127), Q (128..255), and U (256..383) build.
++        // Single uniform __syncthreads() separates ks/qs reads from in-place w_bf/q_bf overwrites (0 spills).
          __nv_bfloat16 (*w_bf)[DK] = reinterpret_cast<__nv_bfloat16 (*)[DK]>(ks);
          __nv_bfloat16 (*q_bf)[DK] = reinterpret_cast<__nv_bfloat16 (*)[DK]>(qs);
--        {
+         {
 -            __nv_bfloat162 wp0 = {}, wp1 = {}, wp2 = {}, wp3 = {};
 -            __nv_bfloat162 qp0 = {}, qp1 = {}, qp2 = {}, qp3 = {};
--            if (tid < DK) {
++            __nv_bfloat162 p0 = {}, p1 = {}, p2 = {}, p3 = {};
+             if (tid < DK) {
 -                float k0 = ks[0][tid] * (beta_s[0] * exp_g_s[0]);
 -                float k1 = ks[1][tid] * (beta_s[1] * exp_g_s[1]);
 -                float k2 = ks[2][tid] * (beta_s[2] * exp_g_s[2]);
@@ -673,14 +672,22 @@ index edc6ecc7..0277b517 100644
 -                float k5 = ks[5][tid] * (beta_s[5] * exp_g_s[5]);
 -                float k6 = ks[6][tid] * (beta_s[6] * exp_g_s[6]);
 -                float k7 = ks[7][tid] * (beta_s[7] * exp_g_s[7]);
--                float w0 = k0;
--                float w1 = __fmaf_rn(T_s[1][0], k0, k1);
--                float w2 = __fmaf_rn(T_s[2][1], k1, __fmaf_rn(T_s[2][0], k0, k2));
--                float w3 = __fmaf_rn(T_s[3][2], k2, __fmaf_rn(T_s[3][1], k1, __fmaf_rn(T_s[3][0], k0, k3)));
--                float w4 = __fmaf_rn(T_s[4][3], k3, __fmaf_rn(T_s[4][2], k2, __fmaf_rn(T_s[4][1], k1, __fmaf_rn(T_s[4][0], k0, k4))));
--                float w5 = __fmaf_rn(T_s[5][4], k4, __fmaf_rn(T_s[5][3], k3, __fmaf_rn(T_s[5][2], k2, __fmaf_rn(T_s[5][1], k1, __fmaf_rn(T_s[5][0], k0, k5)))));
--                float w6 = __fmaf_rn(T_s[6][5], k5, __fmaf_rn(T_s[6][4], k4, __fmaf_rn(T_s[6][3], k3, __fmaf_rn(T_s[6][2], k2, __fmaf_rn(T_s[6][1], k1, __fmaf_rn(T_s[6][0], k0, k6))))));
--                float w7 = __fmaf_rn(T_s[7][6], k6, __fmaf_rn(T_s[7][5], k5, __fmaf_rn(T_s[7][4], k4, __fmaf_rn(T_s[7][3], k3, __fmaf_rn(T_s[7][2], k2, __fmaf_rn(T_s[7][1], k1, __fmaf_rn(T_s[7][0], k0, k7)))))));
++                const int d = tid;
++                float k0 = ks[0][d] * (beta_s[0] * exp_g_s[0]);
++                float k1 = ks[1][d] * (beta_s[1] * exp_g_s[1]);
++                float k2 = ks[2][d] * (beta_s[2] * exp_g_s[2]);
++                float k3 = ks[3][d] * (beta_s[3] * exp_g_s[3]);
++                float k4 = ks[4][d] * (beta_s[4] * exp_g_s[4]);
++                float k5 = ks[5][d] * (beta_s[5] * exp_g_s[5]);
++                float k6 = ks[6][d] * (beta_s[6] * exp_g_s[6]);
++                float k7 = ks[7][d] * (beta_s[7] * exp_g_s[7]);
+                 float w0 = k0;
+                 float w1 = __fmaf_rn(T_s[1][0], k0, k1);
+                 float w2 = __fmaf_rn(T_s[2][1], k1, __fmaf_rn(T_s[2][0], k0, k2));
+@@ -3063,16 +3097,18 @@ extern "C" __global__ void __launch_bounds__(256, 4)
+                 float w5 = __fmaf_rn(T_s[5][4], k4, __fmaf_rn(T_s[5][3], k3, __fmaf_rn(T_s[5][2], k2, __fmaf_rn(T_s[5][1], k1, __fmaf_rn(T_s[5][0], k0, k5)))));
+                 float w6 = __fmaf_rn(T_s[6][5], k5, __fmaf_rn(T_s[6][4], k4, __fmaf_rn(T_s[6][3], k3, __fmaf_rn(T_s[6][2], k2, __fmaf_rn(T_s[6][1], k1, __fmaf_rn(T_s[6][0], k0, k6))))));
+                 float w7 = __fmaf_rn(T_s[7][6], k6, __fmaf_rn(T_s[7][5], k5, __fmaf_rn(T_s[7][4], k4, __fmaf_rn(T_s[7][3], k3, __fmaf_rn(T_s[7][2], k2, __fmaf_rn(T_s[7][1], k1, __fmaf_rn(T_s[7][0], k0, k7)))))));
 -                wp0 = __float22bfloat162_rn(make_float2(w0, w1));
 -                wp1 = __float22bfloat162_rn(make_float2(w2, w3));
 -                wp2 = __float22bfloat162_rn(make_float2(w4, w5));
@@ -690,78 +697,25 @@ index edc6ecc7..0277b517 100644
 -                qp2 = __float22bfloat162_rn(make_float2(qs[4][tid], qs[5][tid]));
 -                qp3 = __float22bfloat162_rn(make_float2(qs[6][tid], qs[7][tid]));
 -            } else {
--                const int d = tid - DK;
--                float v0 = __bfloat162float(vs_s[0][d]) * beta_s[0];
--                float v1 = __bfloat162float(vs_s[1][d]) * beta_s[1];
--                float v2 = __bfloat162float(vs_s[2][d]) * beta_s[2];
--                float v3 = __bfloat162float(vs_s[3][d]) * beta_s[3];
--                float v4 = __bfloat162float(vs_s[4][d]) * beta_s[4];
--                float v5 = __bfloat162float(vs_s[5][d]) * beta_s[5];
--                float v6 = __bfloat162float(vs_s[6][d]) * beta_s[6];
--                float v7 = __bfloat162float(vs_s[7][d]) * beta_s[7];
--                us_s[0][d] = v0;
--                us_s[1][d] = __fmaf_rn(T_s[1][0], v0, v1);
--                us_s[2][d] = __fmaf_rn(T_s[2][1], v1, __fmaf_rn(T_s[2][0], v0, v2));
--                us_s[3][d] = __fmaf_rn(T_s[3][2], v2, __fmaf_rn(T_s[3][1], v1, __fmaf_rn(T_s[3][0], v0, v3)));
--                us_s[4][d] = __fmaf_rn(T_s[4][3], v3, __fmaf_rn(T_s[4][2], v2, __fmaf_rn(T_s[4][1], v1, __fmaf_rn(T_s[4][0], v0, v4))));
--                us_s[5][d] = __fmaf_rn(T_s[5][4], v4, __fmaf_rn(T_s[5][3], v3, __fmaf_rn(T_s[5][2], v2, __fmaf_rn(T_s[5][1], v1, __fmaf_rn(T_s[5][0], v0, v5)))));
--                us_s[6][d] = __fmaf_rn(T_s[6][5], v5, __fmaf_rn(T_s[6][4], v4, __fmaf_rn(T_s[6][3], v3, __fmaf_rn(T_s[6][2], v2, __fmaf_rn(T_s[6][1], v1, __fmaf_rn(T_s[6][0], v0, v6))))));
--                us_s[7][d] = __fmaf_rn(T_s[7][6], v6, __fmaf_rn(T_s[7][5], v5, __fmaf_rn(T_s[7][4], v4, __fmaf_rn(T_s[7][3], v3, __fmaf_rn(T_s[7][2], v2, __fmaf_rn(T_s[7][1], v1, __fmaf_rn(T_s[7][0], v0, v7)))))));
--            }
-+        if (tid < DK) {
-+            const int d = tid;
-+            float k0 = ks[0][d] * (beta_s[0] * exp_g_s[0]);
-+            float k1 = ks[1][d] * (beta_s[1] * exp_g_s[1]);
-+            float k2 = ks[2][d] * (beta_s[2] * exp_g_s[2]);
-+            float k3 = ks[3][d] * (beta_s[3] * exp_g_s[3]);
-+            float k4 = ks[4][d] * (beta_s[4] * exp_g_s[4]);
-+            float k5 = ks[5][d] * (beta_s[5] * exp_g_s[5]);
-+            float k6 = ks[6][d] * (beta_s[6] * exp_g_s[6]);
-+            float k7 = ks[7][d] * (beta_s[7] * exp_g_s[7]);
-+            float w0 = k0;
-+            float w1 = __fmaf_rn(T_s[1][0], k0, k1);
-+            float w2 = __fmaf_rn(T_s[2][1], k1, __fmaf_rn(T_s[2][0], k0, k2));
-+            float w3 = __fmaf_rn(T_s[3][2], k2, __fmaf_rn(T_s[3][1], k1, __fmaf_rn(T_s[3][0], k0, k3)));
-+            float w4 = __fmaf_rn(T_s[4][3], k3, __fmaf_rn(T_s[4][2], k2, __fmaf_rn(T_s[4][1], k1, __fmaf_rn(T_s[4][0], k0, k4))));
-+            float w5 = __fmaf_rn(T_s[5][4], k4, __fmaf_rn(T_s[5][3], k3, __fmaf_rn(T_s[5][2], k2, __fmaf_rn(T_s[5][1], k1, __fmaf_rn(T_s[5][0], k0, k5)))));
-+            float w6 = __fmaf_rn(T_s[6][5], k5, __fmaf_rn(T_s[6][4], k4, __fmaf_rn(T_s[6][3], k3, __fmaf_rn(T_s[6][2], k2, __fmaf_rn(T_s[6][1], k1, __fmaf_rn(T_s[6][0], k0, k6))))));
-+            float w7 = __fmaf_rn(T_s[7][6], k6, __fmaf_rn(T_s[7][5], k5, __fmaf_rn(T_s[7][4], k4, __fmaf_rn(T_s[7][3], k3, __fmaf_rn(T_s[7][2], k2, __fmaf_rn(T_s[7][1], k1, __fmaf_rn(T_s[7][0], k0, k7)))))));
-+            __syncthreads();
-+            w_bf[0][d] = __float2bfloat16_rn(w0); w_bf[1][d] = __float2bfloat16_rn(w1);
-+            w_bf[2][d] = __float2bfloat16_rn(w2); w_bf[3][d] = __float2bfloat16_rn(w3);
-+            w_bf[4][d] = __float2bfloat16_rn(w4); w_bf[5][d] = __float2bfloat16_rn(w5);
-+            w_bf[6][d] = __float2bfloat16_rn(w6); w_bf[7][d] = __float2bfloat16_rn(w7);
-+        } else if (tid < 2 * DK) {
-+            const int d = tid - DK;
-+            float q0 = qs[0][d], q1 = qs[1][d], q2 = qs[2][d], q3 = qs[3][d];
-+            float q4 = qs[4][d], q5 = qs[5][d], q6 = qs[6][d], q7 = qs[7][d];
-+            __syncthreads();
-+            q_bf[0][d] = __float2bfloat16_rn(q0); q_bf[1][d] = __float2bfloat16_rn(q1);
-+            q_bf[2][d] = __float2bfloat16_rn(q2); q_bf[3][d] = __float2bfloat16_rn(q3);
-+            q_bf[4][d] = __float2bfloat16_rn(q4); q_bf[5][d] = __float2bfloat16_rn(q5);
-+            q_bf[6][d] = __float2bfloat16_rn(q6); q_bf[7][d] = __float2bfloat16_rn(q7);
-+        } else if (tid < 3 * DK) {
-+            const int d = tid - 2 * DK;
-+            float v0 = __bfloat162float(vs_s[0][d]) * beta_s[0];
-+            float v1 = __bfloat162float(vs_s[1][d]) * beta_s[1];
-+            float v2 = __bfloat162float(vs_s[2][d]) * beta_s[2];
-+            float v3 = __bfloat162float(vs_s[3][d]) * beta_s[3];
-+            float v4 = __bfloat162float(vs_s[4][d]) * beta_s[4];
-+            float v5 = __bfloat162float(vs_s[5][d]) * beta_s[5];
-+            float v6 = __bfloat162float(vs_s[6][d]) * beta_s[6];
-+            float v7 = __bfloat162float(vs_s[7][d]) * beta_s[7];
-+            __syncthreads();
-+            us_s[0][d] = v0;
-+            us_s[1][d] = __fmaf_rn(T_s[1][0], v0, v1);
-+            us_s[2][d] = __fmaf_rn(T_s[2][1], v1, __fmaf_rn(T_s[2][0], v0, v2));
-+            us_s[3][d] = __fmaf_rn(T_s[3][2], v2, __fmaf_rn(T_s[3][1], v1, __fmaf_rn(T_s[3][0], v0, v3)));
-+            us_s[4][d] = __fmaf_rn(T_s[4][3], v3, __fmaf_rn(T_s[4][2], v2, __fmaf_rn(T_s[4][1], v1, __fmaf_rn(T_s[4][0], v0, v4))));
-+            us_s[5][d] = __fmaf_rn(T_s[5][4], v4, __fmaf_rn(T_s[5][3], v3, __fmaf_rn(T_s[5][2], v2, __fmaf_rn(T_s[5][1], v1, __fmaf_rn(T_s[5][0], v0, v5)))));
-+            us_s[6][d] = __fmaf_rn(T_s[6][5], v5, __fmaf_rn(T_s[6][4], v4, __fmaf_rn(T_s[6][3], v3, __fmaf_rn(T_s[6][2], v2, __fmaf_rn(T_s[6][1], v1, __fmaf_rn(T_s[6][0], v0, v6))))));
-+            us_s[7][d] = __fmaf_rn(T_s[7][6], v6, __fmaf_rn(T_s[7][5], v5, __fmaf_rn(T_s[7][4], v4, __fmaf_rn(T_s[7][3], v3, __fmaf_rn(T_s[7][2], v2, __fmaf_rn(T_s[7][1], v1, __fmaf_rn(T_s[7][0], v0, v7)))))));
-+        } else {
++                p0 = __float22bfloat162_rn(make_float2(w0, w1));
++                p1 = __float22bfloat162_rn(make_float2(w2, w3));
++                p2 = __float22bfloat162_rn(make_float2(w4, w5));
++                p3 = __float22bfloat162_rn(make_float2(w6, w7));
++            } else if (tid < 2 * DK) {
+                 const int d = tid - DK;
++                p0 = __float22bfloat162_rn(make_float2(qs[0][d], qs[1][d]));
++                p1 = __float22bfloat162_rn(make_float2(qs[2][d], qs[3][d]));
++                p2 = __float22bfloat162_rn(make_float2(qs[4][d], qs[5][d]));
++                p3 = __float22bfloat162_rn(make_float2(qs[6][d], qs[7][d]));
++            } else if (tid < 3 * DK) {
++                const int d = tid - 2 * DK;
+                 float v0 = __bfloat162float(vs_s[0][d]) * beta_s[0];
+                 float v1 = __bfloat162float(vs_s[1][d]) * beta_s[1];
+                 float v2 = __bfloat162float(vs_s[2][d]) * beta_s[2];
+@@ -3092,94 +3128,100 @@ extern "C" __global__ void __launch_bounds__(256, 4)
+             }
              __syncthreads();
--            if (tid < DK) {
+             if (tid < DK) {
 -                w_bf[0][tid] = __low2bfloat16(wp0); w_bf[1][tid] = __high2bfloat16(wp0);
 -                w_bf[2][tid] = __low2bfloat16(wp1); w_bf[3][tid] = __high2bfloat16(wp1);
 -                w_bf[4][tid] = __low2bfloat16(wp2); w_bf[5][tid] = __high2bfloat16(wp2);
@@ -770,7 +724,18 @@ index edc6ecc7..0277b517 100644
 -                q_bf[2][tid] = __low2bfloat16(qp1); q_bf[3][tid] = __high2bfloat16(qp1);
 -                q_bf[4][tid] = __low2bfloat16(qp2); q_bf[5][tid] = __high2bfloat16(qp2);
 -                q_bf[6][tid] = __low2bfloat16(qp3); q_bf[7][tid] = __high2bfloat16(qp3);
--            }
++                const int d = tid;
++                w_bf[0][d] = __low2bfloat16(p0); w_bf[1][d] = __high2bfloat16(p0);
++                w_bf[2][d] = __low2bfloat16(p1); w_bf[3][d] = __high2bfloat16(p1);
++                w_bf[4][d] = __low2bfloat16(p2); w_bf[5][d] = __high2bfloat16(p2);
++                w_bf[6][d] = __low2bfloat16(p3); w_bf[7][d] = __high2bfloat16(p3);
++            } else if (tid < 2 * DK) {
++                const int d = tid - DK;
++                q_bf[0][d] = __low2bfloat16(p0); q_bf[1][d] = __high2bfloat16(p0);
++                q_bf[2][d] = __low2bfloat16(p1); q_bf[3][d] = __high2bfloat16(p1);
++                q_bf[4][d] = __low2bfloat16(p2); q_bf[5][d] = __high2bfloat16(p2);
++                q_bf[6][d] = __low2bfloat16(p3); q_bf[7][d] = __high2bfloat16(p3);
+             }
          }
          __syncthreads();
  
@@ -830,7 +795,7 @@ index edc6ecc7..0277b517 100644
 +            qmm_frag::mma(oq_acc, s2_a0, s2_a1, s2_a2, s2_a3, qb2.x, qb2.y);
 +            qmm_frag::mma(ws_acc, s3_a0, s3_a1, s3_a2, s3_a3, wb3.x, wb3.y);
 +            qmm_frag::mma(oq_acc, s3_a0, s3_a1, s3_a2, s3_a3, qb3.x, qb3.y);
-         }
++        }
 +        if (wk == 1) {
 +            ksplit_ws[lv0 + g][2 * t]         = ws_acc[0];
 +            ksplit_ws[lv0 + g][2 * t + 1]     = ws_acc[1];
@@ -840,24 +805,13 @@ index edc6ecc7..0277b517 100644
 +            ksplit_oq[lv0 + g][2 * t + 1]     = oq_acc[1];
 +            ksplit_oq[lv0 + g + 8][2 * t]     = oq_acc[2];
 +            ksplit_oq[lv0 + g + 8][2 * t + 1] = oq_acc[3];
-+        }
+         }
 +        __syncthreads();
  
          // Step 5: Combine v_new = U - WS and O = exp_g * OQ + M @ v_new in scalar registers (0 stack frame!)
 -        const int base_l = lane & ~3;
 -        const int r0_t = 2 * t, r1_t = 2 * t + 1;
-+        if (wk == 0) {
-+            ws_acc[0] += ksplit_ws[lv0 + g][2 * t];
-+            ws_acc[1] += ksplit_ws[lv0 + g][2 * t + 1];
-+            ws_acc[2] += ksplit_ws[lv0 + g + 8][2 * t];
-+            ws_acc[3] += ksplit_ws[lv0 + g + 8][2 * t + 1];
-+            oq_acc[0] += ksplit_oq[lv0 + g][2 * t];
-+            oq_acc[1] += ksplit_oq[lv0 + g][2 * t + 1];
-+            oq_acc[2] += ksplit_oq[lv0 + g + 8][2 * t];
-+            oq_acc[3] += ksplit_oq[lv0 + g + 8][2 * t + 1];
-+            const int base_l = lane & ~3;
-+            const int r0_t = 2 * t, r1_t = 2 * t + 1;
- #pragma unroll
+-#pragma unroll
 -        for (int rh = 0; rh < 2; ++rh) {
 -            const int vr = v0 + g + rh * 8;
 -            const float vn_a = (r0_t < rows) ? (us_s[r0_t][vr] - ws_acc[2 * rh]) : 0.0f;
@@ -886,6 +840,18 @@ index edc6ecc7..0277b517 100644
 -                if (r1_t >= 5) { o1 = __fmaf_rn(M_s[r1_t][4], v4s, o1); o1 = __fmaf_rn(M_s[r1_t][5], v5s, o1); }
 -                if (r1_t >= 7) { o1 = __fmaf_rn(M_s[r1_t][6], v6s, o1); o1 = __fmaf_rn(M_s[r1_t][7], v7s, o1); }
 -                ys_s[r1_t][vr] = __float2bfloat16_rn(o1);
++        if (wk == 0) {
++            ws_acc[0] += ksplit_ws[lv0 + g][2 * t];
++            ws_acc[1] += ksplit_ws[lv0 + g][2 * t + 1];
++            ws_acc[2] += ksplit_ws[lv0 + g + 8][2 * t];
++            ws_acc[3] += ksplit_ws[lv0 + g + 8][2 * t + 1];
++            oq_acc[0] += ksplit_oq[lv0 + g][2 * t];
++            oq_acc[1] += ksplit_oq[lv0 + g][2 * t + 1];
++            oq_acc[2] += ksplit_oq[lv0 + g + 8][2 * t];
++            oq_acc[3] += ksplit_oq[lv0 + g + 8][2 * t + 1];
++            const int base_l = lane & ~3;
++            const int r0_t = 2 * t, r1_t = 2 * t + 1;
++#pragma unroll
 +            for (int rh = 0; rh < 2; ++rh) {
 +                const int vr = lv0 + g + rh * 8;
 +                const float vn_a = (r0_t < rows) ? (us_s[r0_t][vr] - ws_acc[2 * rh]) : 0.0f;
@@ -923,7 +889,7 @@ index edc6ecc7..0277b517 100644
          auto load16 = [&](float4 (&dst)[4], int v_row) {
              const float* p = state_in + sbase + (size_t)v_row * DK + sublane * 4;
  #pragma unroll
-@@ -3197,20 +3228,20 @@ extern "C" __global__ void __launch_bounds__(256, 4)
+@@ -3197,20 +3239,20 @@ extern "C" __global__ void __launch_bounds__(256, 4)
              }
          };
  
@@ -948,7 +914,7 @@ index edc6ecc7..0277b517 100644
                      kv0 = __fmaf_rn(s_cur[c].x, k[c].x, kv0);
                      kv1 = __fmaf_rn(s_cur[c].y, k[c].y, kv1);
                      kv2 = __fmaf_rn(s_cur[c].z, k[c].z, kv2);
-@@ -3334,7 +3365,7 @@ extern "C" __global__ void __launch_bounds__(256, 4)
+@@ -3334,7 +3376,7 @@ extern "C" __global__ void __launch_bounds__(256, 4)
  
      if (conv_out != nullptr) {
          const bool in_place = (conv_out == cs);
@@ -958,7 +924,7 @@ index edc6ecc7..0277b517 100644
                  __nv_bfloat16 vals[3];
  #pragma unroll
 diff --git a/zig/kernels/cuda/qwen4_projection.cu b/zig/kernels/cuda/qwen4_projection.cu
-index 161ce6e8..83ed1358 100644
+index 161ce6e..83ed135 100644
 --- a/zig/kernels/cuda/qwen4_projection.cu
 +++ b/zig/kernels/cuda/qwen4_projection.cu
 @@ -3077,3 +3077,117 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_broadcast_streams(
@@ -1080,7 +1046,7 @@ index 161ce6e8..83ed1358 100644
 +#endif
 +}
 diff --git a/zig/kernels/cuda/sample_slices.cuh b/zig/kernels/cuda/sample_slices.cuh
-index f4c7f7ad..631f83db 100644
+index f4c7f7a..2113cb6 100644
 --- a/zig/kernels/cuda/sample_slices.cuh
 +++ b/zig/kernels/cuda/sample_slices.cuh
 @@ -10,23 +10,153 @@ __device__ __forceinline__ bool sliced(const Rule& rl, unsigned V) {
@@ -1096,15 +1062,6 @@ index f4c7f7ad..631f83db 100644
 +    const unsigned k = rl.top_k;
      const __nv_bfloat16* x = L + static_cast<size_t>(row) * V;
 -    for (unsigned j = t; j < SW; j += ST) sk[j] = lo + j < V ? key(__bfloat162float(x[lo + j]) * rl.inv_t) : 0u;
--    __syncthreads();
--    unsigned* ok = CK + row * C + blockIdx.x * rl.top_k;
--    unsigned* oi = CI + row * C + blockIdx.x * rl.top_k;
--    for (unsigned r = 0; r < rl.top_k; r++) {
--        unsigned bk = 0u, bi = 0xFFFFFFFFu;
--        for (unsigned j = t; j < SW; j += ST)
--            if (sk[j] > bk || (sk[j] == bk && j < bi)) {
--                bk = sk[j];
--                bi = j;
 +
 +    // 1-pass uint4-vectorized load into registers (32 elems/thread) + per-thread max.
 +    unsigned rk[32];
@@ -1125,7 +1082,7 @@ index f4c7f7ad..631f83db 100644
 +                rk[g * 8 + q * 2 + 0] = k0;
 +                rk[g * 8 + q * 2 + 1] = k1;
 +                tmax = max(tmax, max(k0, k1));
-             }
++            }
 +        }
 +    } else {
 +#pragma unroll
@@ -1148,7 +1105,10 @@ index f4c7f7ad..631f83db 100644
 +    __shared__ unsigned cand_n;
 +    tm_s[t] = tmax;
 +    if (t == 0) cand_n = 0u;
-+    __syncthreads();
+     __syncthreads();
+-    unsigned* ok = CK + row * C + blockIdx.x * rl.top_k;
+-    unsigned* oi = CI + row * C + blockIdx.x * rl.top_k;
+-    for (unsigned r = 0; r < rl.top_k; r++) {
 +
 +    for (unsigned sz = 2u; sz <= ST; sz <<= 1) {
 +        for (unsigned stride = sz >> 1; stride > 0u; stride >>= 1) {
@@ -1230,9 +1190,13 @@ index f4c7f7ad..631f83db 100644
 +    }
 +
 +    // Rare tie-heavy fallback (>512 elements >= thresh): exact k-pass register selection.
-+    __shared__ unsigned wk[ST / 32], wi[ST / 32];
++    __shared__ unsigned wk[ST / 32], wi[ST / 32], win_s;
 +    for (unsigned r = 0; r < k; r++) {
-+        unsigned bk = 0u, bi = 0xFFFFFFFFu;
+         unsigned bk = 0u, bi = 0xFFFFFFFFu;
+-        for (unsigned j = t; j < SW; j += ST)
+-            if (sk[j] > bk || (sk[j] == bk && j < bi)) {
+-                bk = sk[j];
+-                bi = j;
 +#pragma unroll
 +        for (int g = 0; g < 4; ++g) {
 +            const unsigned base = g * (ST * 8) + t * 8;
@@ -1244,7 +1208,7 @@ index f4c7f7ad..631f83db 100644
 +                    bk = kv;
 +                    bi = ji;
 +                }
-+            }
+             }
 +        }
  #pragma unroll
          for (int off = 16; off > 0; off >>= 1) {
@@ -1267,10 +1231,10 @@ index f4c7f7ad..631f83db 100644
              ok[r] = bk;
              oi[r] = lo + bi;
 -            sk[bi] = 0u;
-+            wk[0] = bi;
++            win_s = bi;
          }
          __syncthreads();
-+        const unsigned win_i = wk[0];
++        const unsigned win_i = win_s;
 +#pragma unroll
 +        for (int g = 0; g < 4; ++g) {
 +            const unsigned base = g * (ST * 8) + t * 8;
@@ -1280,7 +1244,7 @@ index f4c7f7ad..631f83db 100644
  }
  
 diff --git a/zig/src/cuda/fitq.zig b/zig/src/cuda/fitq.zig
-index a89551ab..f1a07b0b 100644
+index a89551a..f1a07b0 100644
 --- a/zig/src/cuda/fitq.zig
 +++ b/zig/src/cuda/fitq.zig
 @@ -452,6 +452,9 @@ pub const Kernels = struct {
@@ -1294,7 +1258,7 @@ index a89551ab..f1a07b0b 100644
          a.add(seg);
          a.add(@as(i32, @intCast(rows)));
 diff --git a/zig/src/cuda/fitq_p5.zig b/zig/src/cuda/fitq_p5.zig
-index d9c3578b..057f5223 100644
+index d9c3578..057f522 100644
 --- a/zig/src/cuda/fitq_p5.zig
 +++ b/zig/src/cuda/fitq_p5.zig
 @@ -66,6 +66,8 @@ pub const Kernels = struct {
@@ -1343,7 +1307,7 @@ index d9c3578b..057f5223 100644
      pub fn tryLaunchRotSkPlain8M1(p: *const Kernels, s: Stream, segs: []const Seg, in: u64, isign: u64) !bool {
          if (segs.len == 0 or segs[0].kt != 32 or isign == 0 or in % 16 != 0 or segs[0].tok_in != 0) return false;
 diff --git a/zig/src/families/qwen4/cuda_draw.zig b/zig/src/families/qwen4/cuda_draw.zig
-index 839d435d..edbdd37c 100644
+index 839d435..edbdd37 100644
 --- a/zig/src/families/qwen4/cuda_draw.zig
 +++ b/zig/src/families/qwen4/cuda_draw.zig
 @@ -103,7 +103,9 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
@@ -1369,7 +1333,7 @@ index 839d435d..edbdd37c 100644
          pub fn read(d: *Self, offset: usize, out: []u32) !void {
              if (offset % 4 != 0 or offset > d.output.len or out.len * 4 > d.output.len - offset) return error.Qwen4DrawBuffer;
 diff --git a/zig/src/families/qwen4/cuda_fitq.zig b/zig/src/families/qwen4/cuda_fitq.zig
-index 7f2fd42b..d5a28319 100644
+index 7f2fd42..d5a2831 100644
 --- a/zig/src/families/qwen4/cuda_fitq.zig
 +++ b/zig/src/families/qwen4/cuda_fitq.zig
 @@ -769,5 +769,73 @@ pub fn Engine(comptime C: type) type {
@@ -1447,7 +1411,7 @@ index 7f2fd42b..d5a28319 100644
      };
  }
 diff --git a/zig/src/families/qwen4/cuda_gdn.zig b/zig/src/families/qwen4/cuda_gdn.zig
-index 8cc6500a..48af3789 100644
+index 8cc6500..48af378 100644
 --- a/zig/src/families/qwen4/cuda_gdn.zig
 +++ b/zig/src/families/qwen4/cuda_gdn.zig
 @@ -379,47 +379,20 @@ pub fn Kernels(comptime cuda: type) type {
@@ -1513,7 +1477,7 @@ index 8cc6500a..48af3789 100644
              }
              if (batch_max_rows > 1 and p.values == p.keys * 2) {
 diff --git a/zig/src/families/qwen4/cuda_gpu.zig b/zig/src/families/qwen4/cuda_gpu.zig
-index fda143f0..eebddbe1 100644
+index fda143f..78b1f7b 100644
 --- a/zig/src/families/qwen4/cuda_gpu.zig
 +++ b/zig/src/families/qwen4/cuda_gpu.zig
 @@ -18,6 +18,7 @@ pub fn Gpu(comptime C: type) type {
@@ -1548,7 +1512,15 @@ index fda143f0..eebddbe1 100644
              out.bf16_tc64_32x32_fn = out.projection.?.module.function("qwen4_bf16_tc64_32x32") catch null;
              out.bf16_tc64_32x64_sep_fn = out.projection.?.module.function("qwen4_bf16_tc64_32x64_sep") catch null;
              out.bf16_tc64_64x64_sep_fn = out.projection.?.module.function("qwen4_bf16_tc64_64x64_sep") catch null;
-@@ -207,8 +211,26 @@ pub fn Gpu(comptime C: type) type {
+@@ -200,6 +204,7 @@ pub fn Gpu(comptime C: type) type {
+         pub fn sharedExpertForward(g: *Self, layer: usize, x: Tensor, acts: Tensor, out: Tensor) !void {
+             try g.flushPendingProjs();
+             try g.flushPendingHcUp();
++            try g.flushPendingMoeMix();
+             if (Tfp6 == void) return error.Qwen4RoutedLayer;
+             const packed_experts = if (g.tfp6) |*v| v else return error.Qwen4RoutedLayer;
+             try packed_experts.shared(g, layer, x, acts, out);
+@@ -207,8 +212,26 @@ pub fn Gpu(comptime C: type) type {
          pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
              try g.flushPendingProjs();
              try g.flushPendingHcUp();
@@ -1576,7 +1548,7 @@ index fda143f0..eebddbe1 100644
              if (Tfp6 != void) if (g.tfp6) |*v|
                  return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
              if (Routed == void) return error.Qwen4RoutedLayer;
-@@ -264,6 +286,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -264,6 +287,7 @@ pub fn Gpu(comptime C: type) type {
              g.pending_hc_up = null;
              g.pending_hc_mix = null;
              g.pending_hc_inj = null;
@@ -1584,7 +1556,7 @@ index fda143f0..eebddbe1 100644
          }
          fn view(comptime V: type, t: *const Tensor) !V {
              return .{ .buffer = &t.buffer, .offset = t.offset, .len = try t.bytes() };
-@@ -274,6 +297,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -274,6 +298,7 @@ pub fn Gpu(comptime C: type) type {
          pub fn recordTap(g: *Self, src: Tensor, dst: Tensor, taps_n: usize, tap_idx: usize, hc_reduce: ?u32) !void {
              try g.flushPendingProjs();
              try g.flushPendingHcUp();
@@ -1592,7 +1564,7 @@ index fda143f0..eebddbe1 100644
              const rows: u32 = @intCast(src.rows);
              const hidden: u32 = @intCast(g.c.hidden);
              const src_ptr = try src.buffer.at(src.offset);
-@@ -871,6 +895,57 @@ pub fn Gpu(comptime C: type) type {
+@@ -871,6 +896,57 @@ pub fn Gpu(comptime C: type) type {
                  const kg64 = k / 64;
  
                  const fixed_sk = if (rows <= 128) g.pickSplitKFixed64(total_n, kg64, part_buf.len) else 1;
@@ -1650,13 +1622,13 @@ index fda143f0..eebddbe1 100644
                  // 3a0. M = 9..16 wide-K narrow-N (hc.down [256,8192]): tc64_16x32 SK=16 cuts X L2 traffic 4x vs 16x8_wk4!
                  if (rows >= 9 and rows <= 16 and total_n == 256 and k >= 4096 and fixed_sk == 16) {
                      if (g.bf16_tc64_16x32_fn) |f_16x32| {
-@@ -1045,14 +1120,16 @@ pub fn Gpu(comptime C: type) type {
+@@ -1045,14 +1121,16 @@ pub fn Gpu(comptime C: type) type {
  
                  // 3c. Medium-M (17..128, N > 64, SK >= 4): 0-bit-exact separate-reduce BK=64 TC64!
                  //     Eliminates st.cg/__threadfence/atomicAdd stalls (1.19-1.98x faster on hc.down, 1.11-1.16x on qsa.kvi).
 -                if (((fixed_sk >= 8 and rows > 16) or (fixed_sk >= 4 and rows > 32)) and rows <= 128 and total_n > 64 and g.bf16_sk_reduce_fn != null) {
 +                //     For hc.down [256, 8192] with fused act_mode=1 at M=17..32 or M=64, SK=32 saturates 124 SMs and beats cuBLASLt + hc_act_vec!
-+                const sep_sk: u32 = if (total_n == 256 and k >= 4096 and act_mode == 1 and rows >= 17 and (rows <= 32 or rows == 64)) 32 else fixed_sk;
++                const sep_sk: u32 = if (total_n == 256 and k >= 4096 and act_mode == 1 and rows >= 17 and (rows <= 32 or (rows == 64 and g.bf16_sm_count >= 100))) 32 else fixed_sk;
 +                if (((sep_sk >= 8 and rows > 16) or (sep_sk >= 4 and rows > 32)) and rows <= 128 and total_n > 64 and g.bf16_sk_reduce_fn != null) {
                      const part_ld: usize = (total_n + 3) & ~@as(usize, 3);
 -                    const sep_bytes: usize = @as(usize, fixed_sk) * rows * part_ld * 4;
@@ -1670,7 +1642,7 @@ index fda143f0..eebddbe1 100644
                          const f_sep = if (use64) g.bf16_tc64_64x64_sep_fn else g.bf16_tc64_32x64_sep_fn;
                          const bm_sep: usize = if (use64) 64 else 32;
                          const smem_sep: u32 = if (use64) 32768 else 24576;
-@@ -1068,10 +1145,10 @@ pub fn Gpu(comptime C: type) type {
+@@ -1068,10 +1146,10 @@ pub fn Gpu(comptime C: type) type {
                                  a.add(part_buf.ptr);
                                  a.add(@as(i32, @intCast(rows)));
                                  a.add(@as(i32, @intCast(k)));
@@ -1683,7 +1655,7 @@ index fda143f0..eebddbe1 100644
                                      .block = .{ .x = 128, .y = 1, .z = 1 },
                                      .shared = smem_sep,
                                  }, g.backend.stream, &a);
-@@ -1083,7 +1160,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -1083,7 +1161,7 @@ pub fn Gpu(comptime C: type) type {
                                  r.add(out_addr);
                                  r.add(@as(i32, @intCast(rows)));
                                  r.add(@as(i32, @intCast(ldo)));
@@ -1692,7 +1664,7 @@ index fda143f0..eebddbe1 100644
                                  r.add(act_mode);
                                  try C.launch.launch(g.bf16_sk_reduce_fn.?, .{
                                      .grid = .{ .x = @intCast((total_f4 + 31) / 32), .y = 1, .z = 1 },
-@@ -1334,14 +1411,24 @@ pub fn Gpu(comptime C: type) type {
+@@ -1334,14 +1412,24 @@ pub fn Gpu(comptime C: type) type {
              g.pending_hc_inj = null;
              try g.hcActivationDirect(rec.src, rec.dst, g.c.streams, true);
          }
@@ -1717,7 +1689,7 @@ index fda143f0..eebddbe1 100644
              // Fuse immediate hc.inject [M, 4] = normed @ w_inj^T directly into pending (hc.up + hc.mix) launch!
              // Runs piggybacked on idle tail SMs of hc_up_mix, eliminating all 80 small_n_col launches at ~0 us cost!
              if (g.pending_hc_mix) |mix| {
-@@ -1402,6 +1489,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -1402,6 +1490,7 @@ pub fn Gpu(comptime C: type) type {
              if (x.rows == 0) return;
              try g.flushPendingProjs();
              try g.flushPendingHcUp();
@@ -1725,19 +1697,19 @@ index fda143f0..eebddbe1 100644
              const out_addr = try out.buffer.at(out.offset);
              const mark = scratch.used;
              defer scratch.rewind(mark) catch unreachable;
-@@ -1577,7 +1665,10 @@ pub fn Gpu(comptime C: type) type {
+@@ -1577,7 +1666,10 @@ pub fn Gpu(comptime C: type) type {
              {
                  const proj_x = g.pending_proj_x.?;
                  const proj_w = g.pending_projs[0].w;
 -                const use_lt = x.rows >= 17 and proj_w.params.n >= 128 and proj_x.width >= 256 and
 +                const use_sep32_hc = proj_w.params.n == 256 and proj_x.width >= 4096 and proj_x.width % 64 == 0 and
 +                    g.bf16_tc64_32x64_sep_fn != null and g.bf16_sk_reduce_fn != null and
-+                    x.rows >= 17 and (x.rows <= 32 or x.rows == 64);
++                    x.rows >= 17 and (x.rows <= 32 or (x.rows == 64 and g.bf16_sm_count >= 100));
 +                const use_lt = !use_sep32_hc and x.rows >= 17 and proj_w.params.n >= 128 and proj_x.width >= 256 and
                      g.canCublasLtSafe(x.rows, @intCast(proj_w.params.n), proj_x.width, @intCast(proj_w.params.n));
                  if (!use_lt and proj_x.width >= 32 and proj_x.width % 32 == 0 and g.canFastBf16(proj_w, proj_x)) {
                      g.pending_proj_n = 0;
-@@ -1587,6 +1678,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -1587,6 +1679,7 @@ pub fn Gpu(comptime C: type) type {
              }
              try g.flushPendingProjs();
              try g.flushPendingHcUp();
@@ -1745,7 +1717,7 @@ index fda143f0..eebddbe1 100644
              // 2. Defer hc_act (S=4, injection=true) so writeback / writebackNormFused fuses it in registers!
              //    Eliminates 80 qwen4_hc_act_vec launches!
              if (injection and streams == 4 and g.canFastHc(x.rows) and x.width == 4) {
-@@ -1598,6 +1690,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -1598,6 +1691,7 @@ pub fn Gpu(comptime C: type) type {
          }
          pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, sums: Tensor) !void {
              try g.flushPendingProjs();
@@ -1753,7 +1725,7 @@ index fda143f0..eebddbe1 100644
              if (g.pending_hc_up) |rec| {
                  if (sameTensor(up, rec.dst)) {
                      g.pending_hc_up = null;
-@@ -1641,6 +1734,30 @@ pub fn Gpu(comptime C: type) type {
+@@ -1641,6 +1735,30 @@ pub fn Gpu(comptime C: type) type {
                      try g.flushPendingHcInj();
                  }
              }
@@ -1784,7 +1756,7 @@ index fda143f0..eebddbe1 100644
              if (g.canFastHc(x.rows)) {
                  return g.hc.?.hcWritebackVecFlags(g.backend.stream, x.rows, g.rounding == .hf, apply_inj, try view(Hc.View, &x), try view(Hc.View, &branch), try view(Hc.View, &gate), try view(Hc.View, &y));
              }
-@@ -1661,6 +1778,34 @@ pub fn Gpu(comptime C: type) type {
+@@ -1661,6 +1779,34 @@ pub fn Gpu(comptime C: type) type {
                      try g.flushPendingHcInj();
                  }
              }
@@ -1819,7 +1791,7 @@ index fda143f0..eebddbe1 100644
              return g.hc.?.hcWritebackNormFusedFlags(
                  g.backend.stream,
                  h_in.rows,
-@@ -1678,6 +1823,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -1678,6 +1824,7 @@ pub fn Gpu(comptime C: type) type {
          pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
              try g.flushPendingProjs();
              try g.flushPendingHcUp();
@@ -1828,7 +1800,7 @@ index fda143f0..eebddbe1 100644
                  return g.hc.?.denseActVec(g.backend.stream, gate.rows, gate.width, try view(Hc.View, &gate), try view(Hc.View, &up), try view(Hc.View, &y));
              }
 diff --git a/zig/src/families/qwen4/cuda_hc.zig b/zig/src/families/qwen4/cuda_hc.zig
-index 25219555..f3f7b591 100644
+index 2521955..c874a3a 100644
 --- a/zig/src/families/qwen4/cuda_hc.zig
 +++ b/zig/src/families/qwen4/cuda_hc.zig
 @@ -25,6 +25,8 @@ pub fn Kernels(comptime cuda: type) type {
@@ -1920,7 +1892,7 @@ index 25219555..f3f7b591 100644
 +            a.add(@as(c_int, @intCast(streams)));
 +            const flags: c_int = @as(c_int, @intFromBool(round_mid)) | (if (apply_inj_act) @as(c_int, 2) else 0);
 +            a.add(flags);
-+            const grid_y: u32 = if (rows >= 256) 1 else @intCast(streams);
++            const grid_y: u32 = if (rows >= 64) 1 else @intCast(streams);
 +            try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(rows), .y = grid_y }, .block = .{ .x = 256 } }, s, &a);
 +        }
 +
