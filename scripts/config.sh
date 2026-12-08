@@ -71,7 +71,11 @@ case "$HOST_ARCH" in
     ;;
   *) echo "unsupported host architecture: $HOST_ARCH" >&2; exit 1 ;;
 esac
-CUDA_VERSION="${CUDA_VERSION:-13.3.1}"
+if [[ "$SM" == 70 ]]; then
+  CUDA_VERSION="${CUDA_VERSION:-12.8.1}"
+else
+  CUDA_VERSION="${CUDA_VERSION:-13.3.1}"
+fi
 UBUNTU="${UBUNTU:-ubuntu24.04}"
 BUILD_BASE_IMAGE="${BUILD_BASE_IMAGE:-nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU}}"
 RUNTIME_BASE_IMAGE="${RUNTIME_BASE_IMAGE:-nvidia/cuda:${CUDA_VERSION}-runtime-${UBUNTU}}"
@@ -114,7 +118,9 @@ _auto_ctx=262144
 _auto_par=8
 VRAM_TIER_LABEL="64 GiB default"
 if [[ "$AUTO_SCALE" == 1 && "$GPU_VRAM_MIB" =~ ^[0-9]+$ ]] && (( 10#$GPU_VRAM_MIB > 0 )); then
-  if (( 10#$GPU_VRAM_MIB < 45000 )); then
+  if (( 10#$GPU_VRAM_MIB < 36000 )); then
+    _auto_ctx=131072; _auto_par=2; VRAM_TIER_LABEL="32 GiB tier"
+  elif (( 10#$GPU_VRAM_MIB < 45000 )); then
     _auto_ctx=131072; _auto_par=4; VRAM_TIER_LABEL="40 GiB tier"
   elif (( 10#$GPU_VRAM_MIB < 58000 )); then
     _auto_ctx=262144; _auto_par=4; VRAM_TIER_LABEL="48 GiB tier"
