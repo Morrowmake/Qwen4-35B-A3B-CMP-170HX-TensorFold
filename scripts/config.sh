@@ -103,6 +103,10 @@ REASONING_EFFORT="${REASONING_EFFORT:-}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-0.95}"
 TOP_K="${TOP_K:-20}"
+VISION="${VISION:-1}"
+VISION_URLS="${VISION_URLS:-0}"
+VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-}"
+VISION_IMAGE_TOKENS="${VISION_IMAGE_TOKENS:-}"
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
 
 GPU_VRAM_MIB="${GPU_VRAM_MIB:-}"
@@ -137,10 +141,11 @@ unset _auto_ctx _auto_par
 
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-1}"
 
-# 21.35 GiB text GPU weights + 0.49 GiB DFlash2 (8.00 bpw plain8) + ~2.1 GiB CUDA/runtime scratch (~24 GiB).
+# 21.35 GiB text GPU weights + 0.49 GiB DFlash2 (8.00 bpw plain8) + ~2.1 GiB CUDA/runtime scratch (~24 GiB),
+# plus +1.52 GiB (+1,552 MiB measured) for the Qwen4 ViT vision tower + scratch when VISION=1 (~26 GiB).
 # Qwen4-35B-A3B KV cache (10 full-attention layers, 2 KV heads, head_dim 256 + indexer + pooled):
 #   bf16 = 23,680 B/tok, int8 = 13,600 B/tok, plus ~64 MiB fixed GDN/conv/PLE state per stream.
-WEIGHTS_GIB="${WEIGHTS_GIB:-24}"
+WEIGHTS_GIB="${WEIGHTS_GIB:-$(( VISION == 1 ? 26 : 24 ))}"
 kv_mib() {
   local ctx=${1:-$CONTEXT} per=23680
   [[ "$KV_DTYPE" == int8 ]] && per=13600

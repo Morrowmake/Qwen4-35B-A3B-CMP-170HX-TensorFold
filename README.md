@@ -28,9 +28,9 @@ cd Qwen4-35B-A3B-CMP-170HX-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:2866350-sm80` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch` and `0002-qwen4-sampler-and-gdn-optimizations.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:2866350-sm80` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch`, `0002-qwen4-sampler-and-gdn-optimizations.patch`, and `0003-qwen4-cuda-vision.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model, companion tokenizer/config files, and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set), link `model.fitq` and `drafter.fitq`, and verify `FITQ` magic bytes and pinned SHA-256 checksums.
-3. Auto-size `PARALLEL × CONTEXT` from the target GPU's VRAM tier (`AUTO_SCALE=1`, e.g., `8 × 256K` on `64 GB`, `12 × 256K` on unlocked `80 GB`, `16 × 256K` on `96 GB+`), validate serving flags, launch the container on `GPU 0` (`int8` KV, auto GPU prompt cache up to `8 GiB`, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
+3. Auto-size `PARALLEL × CONTEXT` from the target GPU's VRAM tier (`AUTO_SCALE=1`, e.g., `8 × 256K` on `64 GB`, `12 × 256K` on unlocked `80 GB`, `16 × 256K` on `96 GB+`), validate serving flags, launch the container on `GPU 0` (`int8` KV, auto GPU prompt cache up to `~7.75 GiB`, DFlash2, CUDA vision enabled), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
 Stop cleanly with `./stop.sh`. Preview the Docker command without launching via `DRY_RUN=1 ./start.sh`.
 
@@ -67,7 +67,7 @@ git pull && ./start.sh restart
 
 ## Presets & Hardware-Adaptive VRAM Sizing (`40–96+ GB` HBM)
 
-On a `64 GB` CMP 170HX, the `21.35 GiB` text GPU weights, `0.49 GiB` DFlash2 drafter (`8.00 bpw` `plain8` unrotated), and runtime scratch leave `~39 GiB` of HBM for active KV streams and the auto-sized GPU prompt cache (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM). With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
+On a `64 GB` CMP 170HX, the `21.35 GiB` text GPU weights, `0.49 GiB` DFlash2 drafter (`8.00 bpw` `plain8` unrotated), `1.52 GiB` (`1,552 MiB` measured) Qwen4 ViT vision tower + scratch (`VISION=1`, default; pass `VISION=0` for text-only), and runtime scratch leave `~37.5 GiB` of HBM for active KV streams and the auto-sized GPU prompt cache (`~20.5 GB` of the checkpoint is the 8-bit n-gram PLE table streamed from host RAM). With `--kv-cache int8` (default), KV storage across the 10 full-attention layers is `13,600 B/tok` (`~13.0 MiB / 1K tokens`) plus `~64 MiB` of fixed Gated DeltaNet/conv/PLE state per stream.
 
 When `AUTO_SCALE=1` (default) and `CONTEXT` / `PARALLEL` are unset (or `auto`), `scripts/config.sh` queries `nvidia-smi` for `GPU_ID` and picks a VRAM-matched default tier (halving `PARALLEL` automatically when `KV_DTYPE=bf16`). Set `AUTO_SCALE=0` or explicit `PARALLEL=` / `CONTEXT=` values to override:
 
@@ -75,20 +75,20 @@ When `AUTO_SCALE=1` (default) and `CONTEXT` / `PARALLEL` are unset (or `auto`), 
 |---|---|---:|---|
 | `< 45,000 MiB` (`40 GB` A100 / CMP) | `4 × 128K` | `0.52M` | Fits comfortably under `40 GiB` |
 | `45,000–57,999 MiB` (`48 GB`) | `4 × 256K` | `1.05M` | Leaves room for prompt cache |
-| `58,000–73,999 MiB` (`64 GB` CMP 170HX *(default)*) | `8 × 256K` | `2.10M` | `50.92 GiB` active + up to `8 GiB` prompt cache |
+| `58,000–73,999 MiB` (`64 GB` CMP 170HX *(default)*) | `8 × 256K` | `2.10M` | `53.21 GiB` active (`VISION=1`) / `51.69 GiB` (`VISION=0`) + `7.75 GiB` auto prompt cache |
 | `74,000–89,999 MiB` (`80 GB` unlocked CMP 170HX / A100) | `12 × 256K` | `3.15M` | Full `prefill_step=2048` + `8 GiB` prompt cache |
 | `>= 90,000 MiB` (`96 GB+`) | `16 × 256K` | `4.19M` | Max concurrency at full `256K` window |
 
-Explicit preset overrides (any `64 GB+` card):
+Explicit preset overrides (any `64 GB+` card; active VRAM shown with `VISION=1`, subtract `1.52 GiB` when `VISION=0`):
 
-| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Active VRAM | Auto GPU Prompt Cache |
+| Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Active VRAM (`VISION=1`) | Auto GPU Prompt Cache |
 |---|---|---|---:|---:|
-| **`8 × 256K` `int8` KV *(64 GB auto)*** | `./start.sh` | `8 × 256K` (`2.1M` total KV tokens) | `50.92 GiB` | up to `8 GiB` |
-| **`12 × 256K` `int8` KV *(80 GB auto)*** | `./start.sh` | `12 × 256K` (`3.15M` total KV tokens) | `~65.3 GiB` | up to `8 GiB` |
-| **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.1M` total KV tokens) | `52.05 GiB` | auto |
-| **`16 × 192K` `int8` KV *(80 GB swarm)*** | `PARALLEL=16 CONTEXT=196608 ./start.sh restart` | `16 × 192K` (`3.1M` total KV tokens) | `~65.8 GiB` | auto |
-| **`4 × 256K` `int8` KV** | `PARALLEL=4 CONTEXT=262144 ./start.sh restart` | `4 × 256K` (`1.0M` total KV tokens) | `38.13 GiB` | auto |
-| **`2 × 1M` `int8` KV** | `PARALLEL=2 CONTEXT=1048576 ./start.sh restart` | `2 × 1M` (`2.1M` total KV tokens, native 1M) | `51.03 GiB` | auto |
+| **`8 × 256K` `int8` KV *(64 GB auto)*** | `./start.sh` | `8 × 256K` (`2.1M` total KV tokens) | `53.21 GiB` *(53.55 GiB post-vision)* | `7.75 GiB` |
+| **`12 × 256K` `int8` KV *(80 GB auto)*** | `./start.sh` | `12 × 256K` (`3.15M` total KV tokens) | `~66.8 GiB` | up to `8 GiB` |
+| **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.1M` total KV tokens) | `~53.6 GiB` | auto |
+| **`16 × 192K` `int8` KV *(80 GB swarm)*** | `PARALLEL=16 CONTEXT=196608 ./start.sh restart` | `16 × 192K` (`3.1M` total KV tokens) | `~67.3 GiB` | auto |
+| **`4 × 256K` `int8` KV** | `PARALLEL=4 CONTEXT=262144 ./start.sh restart` | `4 × 256K` (`1.0M` total KV tokens) | `~39.6 GiB` | auto |
+| **`2 × 1M` `int8` KV** | `PARALLEL=2 CONTEXT=1048576 ./start.sh restart` | `2 × 1M` (`2.1M` total KV tokens, native 1M) | `~52.5 GiB` | auto |
 
 ---
 
@@ -178,6 +178,8 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `KV_DTYPE` | `int8` | Global KV cache precision (`int8` or `bf16`; auto-scale halves `PARALLEL` for `bf16`) |
 | `DRAFTS` | `1` | `1` enables DFlash2 (`--drafter`), `0` passes `--no-drafts` |
 | `THINKING` / `REASONING_EFFORT` | `1` / *(unset)* | Thinking mode toggle and effort override |
+| `VISION` / `VISION_URLS` | `1` / `0` | Enable Qwen4 CUDA vision (`--vision`, `--vision-urls`; pass `VISION=0` for text-only, saving `~1.52 GiB`) |
+| `VISION_MAX_IMAGES` / `VISION_IMAGE_TOKENS` | *(unset)* | Optional per-request image count and per-image token cap (`--vision-max-images`, `--vision-image-tokens`) |
 | `PROMPT_CACHE_GIB` | *(auto)* | Cap GPU prompt cache size in GiB |
 | `HOST_MEM_FLOOR_GIB` | `28` | Pre-flight host RAM floor in GiB (for `~20.5 GB` host-RAM PLE table) |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `1` | VRAM reserve in GiB |
@@ -193,5 +195,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch) and [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), and [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).
