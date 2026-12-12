@@ -28,7 +28,7 @@ cd Qwen4-35B-A3B-CMP-170HX-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:2866350-sm80` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch`, `0002-qwen4-sampler-and-gdn-optimizations.patch`, `0003-qwen4-cuda-vision.patch`, and `0004-qwen4-oct-sparse-prefill-causal-mask.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:2866350-sm80` from pinned upstream TensorFold (`2866350d5c4230832e5f2807f9e78d6172056275`) + [`patches/`](patches/) (`0001-fitq-qwen4-cuda.patch`, `0002-qwen4-sampler-and-gdn-optimizations.patch`, `0003-qwen4-cuda-vision.patch`, `0004-qwen4-oct-sparse-prefill-causal-mask.patch`, `0005-fitq-page-release.patch`, and `0006-qwen4-int8-kv-ikc-ring.patch`) using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model, companion tokenizer/config files, and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set), link `model.fitq` and `drafter.fitq`, and verify `FITQ` magic bytes and pinned SHA-256 checksums.
 3. Auto-size `PARALLEL × CONTEXT` from the target GPU's VRAM tier (`AUTO_SCALE=1`, e.g., `8 × 256K` on `64 GB`, `12 × 256K` on unlocked `80 GB`, `16 × 256K` on `96 GB+`), validate serving flags, launch the container on `GPU 0` (`int8` KV, auto GPU prompt cache up to `~7.75 GiB`, DFlash2, CUDA vision enabled), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
@@ -162,6 +162,12 @@ Verified on unlocked `128 SM` CMP 170HX cards (`180 W` cap, `--kv-cache int8`, D
 
 <sub>\* `C12` Structured on `80 GB` reported as 3-run median (`2,500.4 tok/s` on `1458 MHz`, `2,494.9 tok/s` on `1728 MHz`; peak `80 GB +HBM` reaches `763.1` C1 / `1,301.7` C2 / `2,345.0` C8 Structured and `343.2` C1 Prose).</sub>
 
+### Memory & Context Optimizations (`patches/0005` & `patches/0006`, contributed by `@nvmmonkey`)
+
+Two lossless patches on top of `0001`–`0004` that cut host RSS after load and reclaim `int8` KV VRAM without changing any model weights or outputs:
+1. **[`0005-fitq-page-release.patch`](patches/0005-fitq-page-release.patch):** Releases host pages of GPU-uploaded FITQ records after load-time `pread` integrity hashing and device upload, keeping only the host-read PLE n-gram table and embedding mapped (`MADV_RANDOM`; measured host RSS drop `34.19 GiB → 0.79 GiB` on `3.20 bpw`, `-97.7%`). Optional environment flags (forwarded automatically by `./start.sh`): `TF_FITQ_RELEASE=0`, `TF_FITQ_HASH_READ=mmap`, `TF_FITQ_HASH_DROP=gpu`, and `TF_FITQ_PREFETCH=1` (opt-in background `pread` prefetch, cleanly joined on shutdown).
+2. **[`0006-qwen4-int8-kv-ikc-ring.patch`](patches/0006-qwen4-int8-kv-ikc-ring.patch):** Stores the `--kv-cache int8` raw BF16 indexer key cache (`IKC`) in a lossless `8,192`-row ring (`pos & 8191`, ring-aware pooling for both text and `0003` M-RoPE vision paths, prompt-cache tag `qwen4-i8kv-ikr8192-v1`; BF16 KV unchanged), reclaiming `~640 MiB` per `256K` stream (~`5.1 GiB` across `8 × 256K` for extra auto GPU prompt cache or higher concurrency). Bit-identical outputs verified past `8,192` tokens across cold prefill, snapshot save/restore, and live CUDA vision (`compute-sanitizer` `0/0/0`).
+
 ---
 
 ## Configuration & Environment Overrides
@@ -195,5 +201,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch), and [`0004-qwen4-oct-sparse-prefill-causal-mask.patch`](patches/0004-qwen4-oct-sparse-prefill-causal-mask.patch) (fixes causal masking in `int8` KV sparse oct prefill past `2,048` tokens, contributed by `@nvmmonkey`) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
+- [`patches/`](patches/) — [`0001-fitq-qwen4-cuda.patch`](patches/0001-fitq-qwen4-cuda.patch), [`0002-qwen4-sampler-and-gdn-optimizations.patch`](patches/0002-qwen4-sampler-and-gdn-optimizations.patch), [`0003-qwen4-cuda-vision.patch`](patches/0003-qwen4-cuda-vision.patch), [`0004-qwen4-oct-sparse-prefill-causal-mask.patch`](patches/0004-qwen4-oct-sparse-prefill-causal-mask.patch) (causal mask fix in `int8` KV sparse oct prefill past `2,048` tokens, `@nvmmonkey`), [`0005-fitq-page-release.patch`](patches/0005-fitq-page-release.patch) (host page release for GPU-uploaded FITQ records, `@nvmmonkey`), and [`0006-qwen4-int8-kv-ikc-ring.patch`](patches/0006-qwen4-int8-kv-ikc-ring.patch) (lossless `8,192`-row `int8` KV IKC ring, `@nvmmonkey`) applied on top of pinned upstream TensorFold `1.3.10` (`2866350d5c`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).
